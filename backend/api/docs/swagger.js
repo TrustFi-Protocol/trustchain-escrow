@@ -102,6 +102,40 @@ swaggerSpec.info['x-webhook-sla'] = {
   },
 };
 
+// Document the compliance dependency observability contract so consumers can
+// discover timeout, retry, and reconciliation guarantees programmatically.
+swaggerSpec.info['x-compliance-dependency-sla'] = {
+  timeout: {
+    bounded: true,
+    description:
+      'Compliance dependency calls are bounded by an explicit timeout; a timeout is treated as a dependency failure, never as a silent success.',
+  },
+  retry: {
+    strategy: 'exponential-with-jitter',
+    attempts: 3,
+    backoff: ['immediate', '250ms', '1s'],
+    retryOn: ['timeout', 'network-error', '5xx'],
+    noRetryOn: ['4xx-validation'],
+  },
+  reconciliation: {
+    inFlight: true,
+    description:
+      'In-flight compliance operations are reconciled after a dependency failure or timeout: the operation is re-checked against the dependency before any state transition, and unresolved operations are surfaced as dependency failures rather than dropped.',
+    states: ['pending', 'in-flight', 'reconciled', 'failed'],
+  },
+  structuredContext: {
+    fields: ['asset', 'fee', 'tenant', 'settlement'],
+    description:
+      'Asset, fee, tenant, and settlement identifiers are kept together in structured logs and error details for every compliance dependency failure.',
+  },
+  compatibility: {
+    publicResponseShapesUnchanged: true,
+    errorEnvelopeUnchanged: true,
+    description:
+      'Public response shapes and error envelopes are unchanged; the observability contract is additive metadata only.',
+  },
+};
+
 /**
  * Attach Swagger UI and JSON spec endpoints to an Express app.
  * @param {import('express').Application} app
