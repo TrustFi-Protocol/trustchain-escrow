@@ -102,6 +102,67 @@ swaggerSpec.info['x-webhook-sla'] = {
   },
 };
 
+// Document the Stellar monitor contract (asset routing invariant) so the
+// required identifiers, validation errors, and dependency-failure behavior
+// are discoverable programmatically alongside the monitor endpoints.
+swaggerSpec.info['x-stellar-monitor-contract'] = {
+  requiredContext: {
+    description:
+      'Monitor requests must carry asset, fee, tenant, and settlement identifiers together; they are echoed in logs and error objects.',
+    fields: ['assetCode', 'assetIssuer', 'fee', 'tenantId', 'settlementId'],
+  },
+  validation: {
+    status: 400,
+    code: 'VALIDATION_ERROR',
+    description:
+      'Returned when required identifiers are missing or malformed. No partial state is persisted.',
+    errorShape: {
+      code: 'VALIDATION_ERROR',
+      message: 'string',
+      correlationId: 'string',
+      context: {
+        assetCode: 'string',
+        assetIssuer: 'string',
+        fee: 'string',
+        tenantId: 'string',
+        settlementId: 'string',
+      },
+    },
+  },
+  dependencyFailure: {
+    description:
+      'When the Stellar/Horizon dependency fails, the in-flight operation is retried with backoff, bounded by a timeout, and reconciled against ledger state before reporting failure.',
+    retry: {
+      strategy: 'exponential-with-jitter',
+      maxAttempts: 3,
+      schedule: ['immediate', '1s', '5s'],
+    },
+    timeout: {
+      perAttempt: '10s',
+      total: '30s',
+    },
+    reconciliation: {
+      description:
+        'After retries are exhausted, the operation is reconciled against the ledger to determine whether the settlement was applied; ambiguous outcomes are reported, never silently dropped.',
+      states: ['applied', 'not_applied', 'unknown'],
+    },
+    errorShape: {
+      code: 'DEPENDENCY_ERROR',
+      message: 'string',
+      correlationId: 'string',
+      retryable: 'boolean',
+      reconciliationState: 'applied | not_applied | unknown',
+      context: {
+        assetCode: 'string',
+        assetIssuer: 'string',
+        fee: 'string',
+        tenantId: 'string',
+        settlementId: 'string',
+      },
+    },
+  },
+};
+
 /**
  * Attach Swagger UI and JSON spec endpoints to an Express app.
  * @param {import('express').Application} app
