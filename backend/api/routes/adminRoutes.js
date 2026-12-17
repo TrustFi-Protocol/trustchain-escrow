@@ -15,9 +15,27 @@ import tenantController from '../controllers/tenantController.js';
 import * as featureFlagController from '../controllers/featureFlagController.js';
 import { getAuditLog, rotateSecrets } from '../../lib/secrets.js';
 import cache from '../../lib/cache.js';
+import logger from '../../lib/logger.js';
 
 // Apply admin authentication to all routes in this file
 router.use(adminAuth);
+
+// Tenant isolation boundary: assert an authenticated admin identity and audit every call.
+router.use((req, res, next) => {
+  if (!req.admin?.adminId) {
+    return res.status(403).json({ error: 'Admin identity required' });
+  }
+  res.on('finish', () => {
+    logger.info('Admin route accessed', {
+      adminId: req.admin.adminId,
+      tenantId: req.params?.tenantId || req.headers['x-tenant-id'] || null,
+      method: req.method,
+      path: req.originalUrl,
+      status: res.statusCode,
+    });
+  });
+  next();
+});
 
 // ── Auth ─────────────────────────────────────────────────────────────────────
 /**
