@@ -106,8 +106,21 @@
  *         schema:
  *           type: string
  *           enum: [Pending, Init, Processing, Approved, Declined]
- *       - $ref: '#/components/parameters/Page'
- *       - $ref: '#/components/parameters/Limit'
+ *       - name: page
+ *         in: query
+ *         description: 1-based page number (hard upper bound enforced by runtime validation)
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *           default: 1
+ *       - name: limit
+ *         in: query
+ *         description: Page size (hard upper bound of 100 enforced by runtime validation)
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *           maximum: 100
+ *           default: 20
  *     responses:
  *       200:
  *         description: Paginated KYC records
@@ -115,6 +128,18 @@
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/PaginatedResponse'
+ *       400:
+ *         description: Invalid or out-of-range pagination input (page must be >= 1, limit must be 1..100)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Invalid pagination parameters: limit must be between 1 and 100"
+ *               asset: "XLM"
+ *               fee: "0.0000100"
+ *               tenant: "trustfi-default"
+ *               settlement: "settlement-pending"
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
  *       403:

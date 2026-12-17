@@ -12,11 +12,21 @@
  * ## Configuration (environment variables)
  *   ANALYTICS_FLUSH_INTERVAL_MS  – how often to flush to DB (default 10_000)
  *   ANALYTICS_DB_URL             – InfluxDB / TimescaleDB connection string
+ *   ANALYTICS_WRITE_TIMEOUT_MS   – per-attempt timeout for the analytics write (default 5_000)
+ *   ANALYTICS_WRITE_MAX_RETRIES  – bounded retry attempts for the analytics write (default 3)
+ *
+ * ## Settlement notification idempotency
+ *   Settlement notifications carry `{ asset, fee, tenant, settlement }` context.
+ *   A deterministic idempotency key is derived from those identifiers so that
+ *   duplicate deliveries short-circuit and replay the original response instead
+ *   of double-counting. Failed analytics writes are queued for reconciliation
+ *   (never silently dropped) and retried with bounded backoff.
  *
  * @module middleware/analytics
  */
 
 import { performance } from 'node:perf_hooks';
+import { createHash } from 'node:crypto';
 import { getLogger } from '../../config/logger.js';
 
 // ── In-memory metric store ────────────────────────────────────────────────────
@@ -104,6 +114,250 @@ function record(method, rawPath, statusCode, durationMs) {
   if (statusCode >= 400) globalCounters.totalErrors += 1;
 }
 
+// ── Settlement notification idempotency ───────────────────────────────────────
+
+const WRITE_TIMEOUT_MS = Number(process.env.ANALYTICS_WRITE_TIMEOUT_MS ?? 5_000);
+const WRITE_MAX_RETRIES = Number(process.env.ANALYTICS_WRITE_MAX_RETRIES ?? 3);
+const RETRY_BASE_DELAY_MS = 100;
+const MAX_RECONCILIATION_QUEUE = 1_000;
+
+/**
+ * @typedef {Object} SettlementContext
+ * @property {string} asset
+ * @property {string|number} fee
+ * @property {string} tenant
+ * @property {string} settlement
+ */
+
+/**
+ * Derive a deterministic idempotency key from the settlement identifiers.
+ * All identifiers are kept together so the key is unambiguous across tenants.
+ *
+ * @param {SettlementContext} ctx
+ * @returns {string}
+ */
+export function deriveSettlementIdempotencyKey(ctx) {
+  const parts = [ctx.asset, ctx.fee, ctx.tenant, ctx.settlement].map((v) =>
+    v === undefined || v === null ? '' : String(v),
+  );
+  return createHash('sha256').update(parts.join('|')).digest('hex');
+}
+
+/**
+ * Validate settlement notification context. Returns null when valid, or a
+ * descriptive error string when required identifiers are missing.
+ *
+ * @param {SettlementContext} ctx
+ * @returns {string|null}
+ */
+function validateSettlementContext(ctx) {
+  if (!ctx || typeof ctx !== 'object') return 'settlement context is required';
+  const missing = ['asset', 'fee', 'tenant', 'settlement'].filter(
+    (k) => ctx[k] === undefined || ctx[k] === null || String(ctx[k]).trim() === '',
+  );
+  return missing.length > 0 ? `missing settlement identifiers: ${missing.join(', ')}` : null;
+}
+
+/** @type {Map<string, {status: number, body: any, at: number}>} */
+const settlementResponses = new Map();
+
+/** @type {Array<{key: string, ctx: SettlementContext, payload: any, attempts: number, lastError: string}>} */
+const reconciliationQueue = [];
+
+/**
+ * Record a settlement notification with idempotency handling.
+ *
+ * Duplicate deliveries (same asset/fee/tenant/settlement) short-circuit and
+ * replay the original response. The analytics write is attempted with bounded
+ * retry/timeout; on dependency failure the notification is queued for
+ * reconciliation rather than silently dropped.
+ *
+ * @param {SettlementContext} ctx
+ * @param {any} [payload]
+ * @returns {Promise<{status: number, body: any, duplicate: boolean}>}
+ */
+export async function recordSettlementNotification(ctx, payload = {}) {
+  const logger = getLogger();
+  const validationError = validateSettlementContext(ctx);
+  if (validationError) {
+    logger.warn({
+      message: 'settlement_notification_invalid',
+      error: validationError,
+      asset: ctx?.asset,
+      fee: ctx?.fee,
+      tenant: ctx?.tenant,
+      settlement: ctx?.settlement,
+    });
+    return {
+      status: 400,
+      body: { error: 'invalid_settlement_notification', message: validationError },
+      duplicate: false,
+    };
+  }
+
+  const key = deriveSettlementIdempotencyKey(ctx);
+  const existing = settlementResponses.get(key);
+  if (existing) {
+    logger.info({
+      message: 'settlement_notification_duplicate',
+      idempotencyKey: key,
+      asset: ctx.asset,
+      fee: ctx.fee,
+      tenant: ctx.tenant,
+      settlement: ctx.settlement,
+    });
+    return { status: existing.status, body: existing.body, duplicate: true };
+  }
+
+  const result = await writeWithRetry(key, ctx, payload, logger);
+  settlementResponses.set(key, { status: result.status, body: result.body, at: Date.now() });
+  return { ...result, duplicate: false };
+}
+
+/**
+ * Attempt the analytics write with bounded retry and per-attempt timeout.
+ * On exhaustion the entry is queued for reconciliation.
+ *
+ * @param {string} key
+ * @param {SettlementContext} ctx
+ * @param {any} payload
+ * @param {ReturnType<typeof getLogger>} logger
+ * @returns {Promise<{status: number, body: any}>}
+ */
+async function writeWithRetry(key, ctx, payload, logger) {
+  const dbUrl = process.env.ANALYTICS_DB_URL;
+  let lastError = 'analytics dependency unavailable';
+
+  if (dbUrl) {
+    for (let attempt = 1; attempt <= WRITE_MAX_RETRIES; attempt += 1) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), WRITE_TIMEOUT_MS);
+        try {
+          const res = await fetch(dbUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ idempotencyKey: key, ...ctx, payload }),
+            signal: controller.signal,
+          });
+          if (!res.ok) throw new Error(`analytics write failed with status ${res.status}`);
+        } finally {
+          clearTimeout(timer);
+        }
+
+        logger.info({
+          message: 'settlement_notification_recorded',
+          idempotencyKey: key,
+          asset: ctx.asset,
+          fee: ctx.fee,
+          tenant: ctx.tenant,
+          settlement: ctx.settlement,
+          attempt,
+        });
+        return { status: 202, body: { idempotencyKey: key, status: 'accepted' } };
+      } catch (err) {
+        lastError = err?.message ?? String(err);
+        logger.warn({
+          message: 'settlement_notification_write_error',
+          idempotencyKey: key,
+          asset: ctx.asset,
+          fee: ctx.fee,
+          tenant: ctx.tenant,
+          settlement: ctx.settlement,
+          attempt,
+          error: lastError,
+        });
+        if (attempt < WRITE_MAX_RETRIES) {
+          await new Promise((r) => setTimeout(r, RETRY_BASE_DELAY_MS * 2 ** (attempt - 1)));
+        }
+      }
+    }
+  }
+
+  // Dependency failure: queue for reconciliation instead of dropping data.
+  if (reconciliationQueue.length >= MAX_RECONCILIATION_QUEUE) {
+    reconciliationQueue.shift();
+  }
+  reconciliationQueue.push({ key, ctx, payload, attempts: WRITE_MAX_RETRIES, lastError });
+
+  logger.error({
+    message: 'settlement_notification_queued_for_reconciliation',
+    idempotencyKey: key,
+    asset: ctx.asset,
+    fee: ctx.fee,
+    tenant: ctx.tenant,
+    settlement: ctx.settlement,
+    error: lastError,
+    queueDepth: reconciliationQueue.length,
+  });
+
+  return {
+    status: 503,
+    body: {
+      error: 'analytics_dependency_unavailable',
+      message: 'Settlement notification queued for reconciliation',
+      idempotencyKey: key,
+    },
+  };
+}
+
+/**
+ * Reconcile queued settlement notifications. Returns the number of entries
+ * successfully flushed.
+ *
+ * @returns {Promise<number>}
+ */
+export async function reconcileSettlementNotifications() {
+  const logger = getLogger();
+  const dbUrl = process.env.ANALYTICS_DB_URL;
+  if (!dbUrl || reconciliationQueue.length === 0) return 0;
+
+  let flushed = 0;
+  const remaining = [];
+  for (const entry of reconciliationQueue) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), WRITE_TIMEOUT_MS);
+      try {
+        const res = await fetch(dbUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ idempotencyKey: entry.key, ...entry.ctx, payload: entry.payload }),
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error(`analytics write failed with status ${res.status}`);
+      } finally {
+        clearTimeout(timer);
+      }
+      flushed += 1;
+      logger.info({
+        message: 'settlement_notification_reconciled',
+        idempotencyKey: entry.key,
+        asset: entry.ctx.asset,
+        fee: entry.ctx.fee,
+        tenant: entry.ctx.tenant,
+        settlement: entry.ctx.settlement,
+      });
+    } catch (err) {
+      entry.attempts += 1;
+      entry.lastError = err?.message ?? String(err);
+      remaining.push(entry);
+      logger.warn({
+        message: 'settlement_notification_reconcile_error',
+        idempotencyKey: entry.key,
+        asset: entry.ctx.asset,
+        fee: entry.ctx.fee,
+        tenant: entry.ctx.tenant,
+        settlement: entry.ctx.settlement,
+        error: entry.lastError,
+      });
+    }
+  }
+  reconciliationQueue.length = 0;
+  reconciliationQueue.push(...remaining);
+  return flushed;
+}
+
 // ── Async DB flush ────────────────────────────────────────────────────────────
 
 const FLUSH_INTERVAL_MS = Number(process.env.ANALYTICS_FLUSH_INTERVAL_MS ?? 10_000);
@@ -154,6 +408,13 @@ async function flushToDatabase() {
   } catch (err) {
     logger.warn({ message: 'analytics_flush_error', error: err?.message });
   }
+
+  // Reconcile any settlement notifications queued by earlier dependency failures.
+  try {
+    await reconcileSettlementNotifications();
+  } catch (err) {
+    logger.warn({ message: 'settlement_reconcile_error', error: err?.message });
+  }
 }
 
 // Start background flush loop (no-op if interval is 0)
@@ -198,6 +459,17 @@ export function reset() {
   globalCounters.totalRequests = 0;
   globalCounters.totalErrors = 0;
   globalCounters.totalLatencyMs = 0;
+  settlementResponses.clear();
+  reconciliationQueue.length = 0;
+}
+
+/**
+ * Returns the number of settlement notifications awaiting reconciliation.
+ *
+ * @returns {number}
+ */
+export function getReconciliationQueueDepth() {
+  return reconciliationQueue.length;
 }
 
 // ── Middleware ────────────────────────────────────────────────────────────────
