@@ -76,3 +76,59 @@ export function findUndocumentedRoutes(registered, documented, excludes = []) {
   }
   return [...missing].sort();
 }
+
+/**
+ * TrustFi contract regression checks (#772, #773, #783, #784).
+ *
+ * Additive and isolated from the route coverage logic above: asserts that the
+ * generated OpenAPI spec carries the TrustFi multi-asset contract elements
+ * (asset, fee, tenant, settlement context) plus the retry/timeout/reconciliation
+ * and structured metrics documentation.
+ */
+export const TRUSTFI_CONTRACT_MARKERS = {
+  events: ['cache invalidation', 'retry', 'timeout', 'reconciliation'],
+  users: ['dependency timeout', 'metrics'],
+  swagger: ['metrics', 'retry', 'timeout', 'reconciliation'],
+};
+
+const readDocSource = (root, ...segments) =>
+  fs.readFileSync(path.join(root, 'api', 'docs', ...segments), 'utf8');
+
+/** Collect the TrustFi contract elements present in the generated OpenAPI spec. */
+export function collectTrustFiContract(root = backendRoot) {
+  const spec = swaggerJsdoc({
+    definition: { openapi: '3.0.0', info: { title: 'trustfi-contract', version: '0' } },
+    apis: [path.join(root, 'api', 'docs', 'paths', '*.js')],
+  });
+  const schemas = spec.components?.schemas || {};
+  const eventsDoc = JSON.stringify(spec.paths?.['/api/events'] || {});
+  const usersDoc = JSON.stringify(spec.paths?.['/api/users'] || {});
+  const swaggerSource = readDocSource(root, 'swagger.js');
+  const eventsSource = readDocSource(root, 'paths', 'events.js');
+  const usersSource = readDocSource(root, 'paths', 'users.js');
+  return {
+    hasTrustFiContextSchema: Boolean(schemas.TrustFiContext),
+    hasStandardErrorEnvelope: Boolean(schemas.StandardErrorEnvelope),
+    eventsDoc: `${eventsDoc}\n${eventsSource}`.toLowerCase(),
+    usersDoc: `${usersDoc}\n${usersSource}`.toLowerCase(),
+    swaggerSource: swaggerSource.toLowerCase(),
+  };
+}
+
+/** Return a list of missing TrustFi contract markers (empty when the contract is intact). */
+export function findMissingTrustFiContract(root = backendRoot) {
+  const contract = collectTrustFiContract(root);
+  const missing = [];
+  if (!contract.hasTrustFiContextSchema) missing.push('schema:TrustFiContext');
+  if (!contract.hasStandardErrorEnvelope) missing.push('schema:StandardErrorEnvelope');
+  for (const marker of TRUSTFI_CONTRACT_MARKERS.events) {
+    if (!contract.eventsDoc.includes(marker)) missing.push(`events:${marker}`);
+  }
+  for (const marker of TRUSTFI_CONTRACT_MARKERS.users) {
+    if (!contract.usersDoc.includes(marker)) missing.push(`users:${marker}`);
+  }
+  for (const marker of TRUSTFI_CONTRACT_MARKERS.swagger) {
+    if (!contract.swaggerSource.includes(marker)) missing.push(`swagger:${marker}`);
+  }
+  return missing;
+}

@@ -52,6 +52,99 @@ const options = {
         url: '/api',
       },
     ],
+    components: {
+      schemas: {
+        TrustFiContext: {
+          type: 'object',
+          description:
+            'TrustFi multi-asset operational context. Asset, fee, tenant, and ' +
+            'settlement identifiers are always kept together in logs, errors, ' +
+            'and reconciliation records.',
+          required: ['asset', 'fee', 'tenant', 'settlement'],
+          properties: {
+            asset: {
+              type: 'string',
+              description: 'Asset identifier (e.g. XLM, USDC) involved in the operation.',
+            },
+            fee: {
+              type: 'string',
+              description: 'Fee identifier or fee amount applied to the operation.',
+            },
+            tenant: {
+              type: 'string',
+              description: 'Tenant identifier that owns the operation.',
+            },
+            settlement: {
+              type: 'string',
+              description: 'Settlement identifier used to reconcile the operation.',
+            },
+          },
+        },
+        StandardErrorEnvelope: {
+          type: 'object',
+          description:
+            'Standard error envelope returned by the API. Matches ' +
+            'backend/api/middleware/responseEnvelope.js and backend/lib/httpErrors.js.',
+          required: ['success', 'error'],
+          properties: {
+            success: {
+              type: 'boolean',
+              enum: [false],
+              description: 'Always false for error responses.',
+            },
+            error: {
+              type: 'object',
+              required: ['code', 'message'],
+              properties: {
+                code: {
+                  type: 'string',
+                  description: 'Stable machine-readable error code.',
+                },
+                message: {
+                  type: 'string',
+                  description: 'Human-readable error message.',
+                },
+                details: {
+                  type: 'object',
+                  description: 'Optional structured error details.',
+                },
+                context: {
+                  $ref: '#/components/schemas/TrustFiContext',
+                },
+              },
+            },
+          },
+        },
+      },
+      responses: {
+        DependencyTimeout: {
+          description:
+            'A downstream dependency timed out while processing the TrustFi ' +
+            'operation. The in-flight operation is retried with backoff and ' +
+            'reconciled against the settlement identifier; no data is silently lost.',
+          content: {
+            'application/json': {
+              schema: {
+                $ref: '#/components/schemas/StandardErrorEnvelope',
+              },
+            },
+          },
+        },
+        OperatorRecovery: {
+          description:
+            'The operation requires operator recovery. The response carries the ' +
+            'standard error envelope together with the TrustFi context (asset, ' +
+            'fee, tenant, settlement) so the in-flight operation can be reconciled.',
+          content: {
+            'application/json': {
+              schema: {
+                $ref: '#/components/schemas/StandardErrorEnvelope',
+              },
+            },
+          },
+        },
+      },
+    },
   },
   apis: ['./backend/api/routes/*.js', './backend/api/controllers/*.js'],
 };
