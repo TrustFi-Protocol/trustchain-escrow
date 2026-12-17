@@ -227,6 +227,47 @@ export const errorsTotal = new client.Counter({
   registers: [register],
 });
 
+// ── Dispute Dependency Metrics ────────────────────────────────────────────────
+// Low-cardinality labels only (dependency, operation, outcome). Tenant, asset,
+// fee, and settlement identifiers are intentionally excluded from labels and
+// belong in structured logs/errors instead.
+
+export const disputeDependencyDuration = new client.Histogram({
+  name: 'dispute_dependency_duration_ms',
+  help: 'Duration of dispute controller dependency calls in milliseconds',
+  labelNames: ['dependency', 'operation'],
+  buckets: [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000],
+  registers: [register],
+});
+
+export const disputeDependencyTimeoutsTotal = new client.Counter({
+  name: 'dispute_dependency_timeouts_total',
+  help: 'Total number of dispute dependency calls that timed out',
+  labelNames: ['dependency', 'operation'],
+  registers: [register],
+});
+
+export const disputeDependencyRetriesTotal = new client.Counter({
+  name: 'dispute_dependency_retries_total',
+  help: 'Total number of retry attempts for dispute dependency calls',
+  labelNames: ['dependency', 'operation'],
+  registers: [register],
+});
+
+export const disputeDependencyRetryExhaustedTotal = new client.Counter({
+  name: 'dispute_dependency_retry_exhausted_total',
+  help: 'Total number of dispute dependency calls that exhausted all retries',
+  labelNames: ['dependency', 'operation'],
+  registers: [register],
+});
+
+export const disputeDependencyReconciliationTotal = new client.Counter({
+  name: 'dispute_dependency_reconciliation_total',
+  help: 'Total number of dispute dependency reconciliation outcomes',
+  labelNames: ['dependency', 'operation', 'outcome'], // outcome: success | failure
+  registers: [register],
+});
+
 // ── Compression Metrics ───────────────────────────────────────────────────────
 
 export const compressedResponsesTotal = new client.Counter({

@@ -18,6 +18,229 @@ import { validateAppealDeadline } from '../../services/disputeResolution.js';
  * `validate(disputeListQueryRules)` and `validate(disputeEscrowIdParamRules)`.
  */
 
+// ---------------------------------------------------------------------------
+// TrustFi dependency timeout / retry / reconciliation policy
+// ---------------------------------------------------------------------------
+
+const DEPENDENCY_TIMEOUT_MS = Number(process.env.DISPUTE_DEPENDENCY_TIMEOUT_MS) || 5000;
+const DEPENDENCY_MAX_RETRIES = Number(process.env.DISPUTE_DEPENDENCY_MAX_RETRIES) || 2;
+const DEPENDENCY_RETRY_BASE_DELAY_MS = Number(process.env.DISPUTE_DEPENDENCY_RETRY_DELAY_MS) || 100;
+
+const RETRYABLE_ERROR_CODES = new Set([
+  'DEPENDENCY_TIMEOUT',
+  'ETIMEDOUT',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'EAI_AGAIN',
+  'P1001',
+  'P1002',
+  'P1017',
+]);
+
+class DependencyTimeoutError extends Error {
+  constructor(message, context, cause) {
+    super(message);
+    this.name = 'DependencyTimeoutError';
+    this.code = 'DEPENDENCY_TIMEOUT';
+    this.retryable = true;
+    this.context = context;
+    this.cause = cause;
+  }
+}
+
+class InvalidInputError extends Error {
+  constructor(message, context) {
+    super(message);
+    this.name = 'InvalidInputError';
+    this.code = 'INVALID_INPUT';
+    this.retryable = false;
+    this.context = context;
+  }
+}
+
+const isRetryableDependencyError = (error) => {
+  if (!error) return false;
+  if (error instanceof InvalidInputError) return false;
+  if (error.retryable === false) return false;
+  if (error instanceof DependencyTimeoutError) return true;
+  if (error.code && RETRYABLE_ERROR_CODES.has(error.code)) return true;
+  return false;
+};
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Assemble the TrustFi context (asset, fee, tenant, settlement/escrow, dispute,
+ * correlation) so every log line and error on the dependency path carries the
+ * same identifiers.
+ */
+const buildTrustFiContext = (req, dispute, escrow, extra = {}) => {
+  const resolvedEscrow = escrow || dispute?.escrow || null;
+  const tenantId = req?.tenant?.id ?? dispute?.tenantId ?? resolvedEscrow?.tenantId ?? null;
+  const settlementId =
+    resolvedEscrow?.id ?? resolvedEscrow?.escrowId ?? dispute?.escrowId ?? extra.settlementId ?? null;
+
+  return {
+    tenantId,
+    assetAddress: resolvedEscrow?.tokenAddress ?? extra.assetAddress ?? null,
+    assetSymbol: resolvedEscrow?.tokenSymbol ?? extra.assetSymbol ?? null,
+    feeAmount: resolvedEscrow?.feeAmount ?? extra.feeAmount ?? null,
+    feeBps: resolvedEscrow?.feeBps ?? extra.feeBps ?? null,
+    settlementId: settlementId !== null && settlementId !== undefined ? String(settlementId) : null,
+    escrowId: settlementId !== null && settlementId !== undefined ? String(settlementId) : null,
+    disputeId: dispute?.id ?? extra.disputeId ?? null,
+    correlationId:
+      req?.correlationId ??
+      req?.headers?.['x-correlation-id'] ??
+      req?.headers?.['x-request-id'] ??
+      extra.correlationId ??
+      null,
+  };
+};
+
+const emitDependencyMetric = (metric, context, details = {}) => {
+  const payload = {
+    metric,
+    ...context,
+    ...details,
+    timestamp: new Date().toISOString(),
+  };
+  // Structured single-line metric for log aggregation.
+  console.warn(`[trustfi-metric] ${JSON.stringify(payload)}`);
+  return payload;
+};
+
+const logDependencyError = (message, context, error, details = {}) => {
+  console.error(
+    JSON.stringify({
+      level: 'error',
+      message,
+      ...context,
+      ...details,
+      error: error
+        ? { name: error.name, code: error.code, message: error.message }
+        : undefined,
+      timestamp: new Date().toISOString(),
+    }),
+  );
+};
+
+/**
+ * Wrap a dependency call with an explicit timeout and bounded retry policy.
+ * Retryable timeouts are retried with exponential backoff; invalid input and
+ * non-retryable errors fail fast.
+ */
+const withDependencyTimeout = async (operation, fn, context, options = {}) => {
+  const timeoutMs = options.timeoutMs ?? DEPENDENCY_TIMEOUT_MS;
+  const maxRetries = options.maxRetries ?? DEPENDENCY_MAX_RETRIES;
+  const baseDelayMs = options.baseDelayMs ?? DEPENDENCY_RETRY_BASE_DELAY_MS;
+
+  let attempt = 0;
+  let lastError;
+
+  while (attempt <= maxRetries) {
+    attempt += 1;
+    let timer;
+    try {
+      const result = await Promise.race([
+        Promise.resolve().then(fn),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            reject(
+              new DependencyTimeoutError(
+                `Dependency "${operation}" timed out after ${timeoutMs}ms`,
+                context,
+              ),
+            );
+          }, timeoutMs);
+        }),
+      ]);
+      clearTimeout(timer);
+      return result;
+    } catch (error) {
+      clearTimeout(timer);
+      lastError = error;
+
+      if (!isRetryableDependencyError(error)) {
+        logDependencyError(`Dependency "${operation}" failed (non-retryable)`, context, error, {
+          operation,
+          attempt,
+        });
+        throw error;
+      }
+
+      emitDependencyMetric('dispute_dependency_timeout', context, {
+        operation,
+        attempt,
+        maxRetries,
+        timeoutMs,
+        errorCode: error.code,
+      });
+
+      if (attempt > maxRetries) {
+        break;
+      }
+
+      emitDependencyMetric('dispute_dependency_retry', context, {
+        operation,
+        attempt,
+        nextAttempt: attempt + 1,
+        delayMs: baseDelayMs * 2 ** (attempt - 1),
+      });
+
+      await sleep(baseDelayMs * 2 ** (attempt - 1));
+    }
+  }
+
+  logDependencyError(`Dependency "${operation}" exhausted retries`, context, lastError, {
+    operation,
+    attempts: attempt,
+  });
+  throw lastError;
+};
+
+/**
+ * Record an in-flight operation marker before a potentially committing call so
+ * that a timeout can be reconciled against persisted state instead of silently
+ * dropping the operation.
+ */
+const beginInFlightOperation = (operation, context, details = {}) => {
+  const marker = {
+    operation,
+    ...context,
+    ...details,
+    startedAt: new Date().toISOString(),
+  };
+  console.warn(`[trustfi-inflight] ${JSON.stringify(marker)}`);
+  return marker;
+};
+
+const reconcileInFlightOperation = async (operation, context, marker, verify) => {
+  let persisted = null;
+  try {
+    persisted = await verify();
+  } catch (verifyError) {
+    logDependencyError(`Reconciliation read failed for "${operation}"`, context, verifyError, {
+      operation,
+      startedAt: marker?.startedAt,
+    });
+    emitDependencyMetric('dispute_reconciliation_failed', context, {
+      operation,
+      startedAt: marker?.startedAt,
+    });
+    return { reconciled: false, persisted: null };
+  }
+
+  const reconciled = Boolean(persisted);
+  emitDependencyMetric(
+    reconciled ? 'dispute_reconciliation_confirmed' : 'dispute_reconciliation_pending',
+    context,
+    { operation, startedAt: marker?.startedAt },
+  );
+  return { reconciled, persisted };
+};
+=======
+
 const VALID_DISPUTE_SORT_FIELDS = new Set(['raisedAt', 'resolvedAt', 'id']);
 const VALID_SORT_ORDERS = new Set(['asc', 'desc']);
 
@@ -189,6 +412,8 @@ const getDispute = async (req, res) => {
 };
 
 const postEvidence = async (req, res) => {
+  const dispute = req.dispute;
+  const context = buildTrustFiContext(req, dispute);
   try {
     const { description, role } = req.body;
     const userAddress = req.userAddress; // set by validateDisputeAccess in fileUpload middleware
@@ -197,7 +422,6 @@ const postEvidence = async (req, res) => {
       return res.status(401).json({ error: 'User not authenticated' });
     }
 
-    const dispute = req.dispute;
     const uploadResults = req.ipfsUploadResults || [];
     const scanResults = req.virusScanResults || [];
 
@@ -212,41 +436,108 @@ const postEvidence = async (req, res) => {
 
     for (const uploadResult of uploadResults) {
       const scanResult = scanResults.find((s) => s.originalname === uploadResult.originalname);
-
-      const evidenceRecord = await prisma.disputeEvidence.create({
-        data: {
-          tenantId: req.tenant.id,
-          disputeId: dispute.id,
-          submittedBy: userAddress,
-          role: role || determineUserRole(dispute, userAddress),
-          evidenceType: uploadResult.metadata.mimeType.startsWith('image/') ? 'image' : 'file',
-          content: uploadResult.ipfsCid,
-          description: description || null,
-          filename: uploadResult.originalname,
-          mimeType: uploadResult.mimetype,
-          fileSize: uploadResult.size,
-          ipfsCid: uploadResult.ipfsCid,
-          thumbnailCid: uploadResult.thumbnailCid,
-          scanStatus: scanResult?.status || 'pending',
-          scanResult: JSON.stringify(scanResult) || null,
-        },
+      const marker = beginInFlightOperation('postEvidence.create', context, {
+        filename: uploadResult.originalname,
+        ipfsCid: uploadResult.ipfsCid,
       });
+
+      let evidenceRecord;
+      try {
+        evidenceRecord = await withDependencyTimeout(
+          'prisma.disputeEvidence.create',
+          () =>
+            prisma.disputeEvidence.create({
+              data: {
+                tenantId: req.tenant.id,
+                disputeId: dispute.id,
+                submittedBy: userAddress,
+                role: role || determineUserRole(dispute, userAddress),
+                evidenceType: uploadResult.metadata.mimeType.startsWith('image/')
+                  ? 'image'
+                  : 'file',
+                content: uploadResult.ipfsCid,
+                description: description || null,
+                filename: uploadResult.originalname,
+                mimeType: uploadResult.mimetype,
+                fileSize: uploadResult.size,
+                ipfsCid: uploadResult.ipfsCid,
+                thumbnailCid: uploadResult.thumbnailCid,
+                scanStatus: scanResult?.status || 'pending',
+                scanResult: JSON.stringify(scanResult) || null,
+              },
+            }),
+          context,
+        );
+      } catch (createError) {
+        if (createError?.code === 'DEPENDENCY_TIMEOUT') {
+          const { reconciled, persisted } = await reconcileInFlightOperation(
+            'postEvidence.create',
+            context,
+            marker,
+            () =>
+              prisma.disputeEvidence.findFirst({
+                where: {
+                  tenantId: req.tenant.id,
+                  disputeId: dispute.id,
+                  ipfsCid: uploadResult.ipfsCid,
+                },
+              }),
+          );
+          if (reconciled && persisted) {
+            evidenceRecords.push(persisted);
+            continue;
+          }
+        }
+        throw createError;
+      }
 
       evidenceRecords.push(evidenceRecord);
     }
 
     if (description && uploadResults.length === 0) {
-      const textEvidence = await prisma.disputeEvidence.create({
-        data: {
-          tenantId: req.tenant.id,
-          disputeId: dispute.id,
-          submittedBy: userAddress,
-          role: role || determineUserRole(dispute, userAddress),
-          evidenceType: 'text',
-          content: description,
-          description: null,
-        },
+      const marker = beginInFlightOperation('postEvidence.createText', context, {
+        descriptionLength: description.length,
       });
+      let textEvidence;
+      try {
+        textEvidence = await withDependencyTimeout(
+          'prisma.disputeEvidence.create',
+          () =>
+            prisma.disputeEvidence.create({
+              data: {
+                tenantId: req.tenant.id,
+                disputeId: dispute.id,
+                submittedBy: userAddress,
+                role: role || determineUserRole(dispute, userAddress),
+                evidenceType: 'text',
+                content: description,
+                description: null,
+              },
+            }),
+          context,
+        );
+      } catch (createError) {
+        if (createError?.code === 'DEPENDENCY_TIMEOUT') {
+          const { reconciled, persisted } = await reconcileInFlightOperation(
+            'postEvidence.createText',
+            context,
+            marker,
+            () =>
+              prisma.disputeEvidence.findFirst({
+                where: {
+                  tenantId: req.tenant.id,
+                  disputeId: dispute.id,
+                  evidenceType: 'text',
+                  content: description,
+                },
+              }),
+          );
+          if (reconciled && persisted) {
+            textEvidence = persisted;
+          }
+        }
+        if (!textEvidence) throw createError;
+      }
 
       evidenceRecords.push(textEvidence);
     }
@@ -255,10 +546,18 @@ const postEvidence = async (req, res) => {
       evidenceRecords.map(async (evidence) => {
         const evidenceData = { ...evidence };
         if (evidence.ipfsCid) {
-          evidenceData.fileUrl = await ipfsService.getFileUrl(evidence.ipfsCid);
+          evidenceData.fileUrl = await withDependencyTimeout(
+            'ipfs.getFileUrl',
+            () => ipfsService.getFileUrl(evidence.ipfsCid),
+            context,
+          );
         }
         if (evidence.thumbnailCid) {
-          evidenceData.thumbnailUrl = await ipfsService.getFileUrl(evidence.thumbnailCid);
+          evidenceData.thumbnailUrl = await withDependencyTimeout(
+            'ipfs.getFileUrl',
+            () => ipfsService.getFileUrl(evidence.thumbnailCid),
+            context,
+          );
         }
         return evidenceData;
       }),
@@ -278,7 +577,16 @@ const postEvidence = async (req, res) => {
       count: evidenceRecords.length,
     });
   } catch (error) {
-    console.error('Error posting evidence:', error);
+    if (error?.code === 'DEPENDENCY_TIMEOUT') {
+      logDependencyError('Error posting evidence (dependency timeout)', context, error);
+      return res.status(503).json({
+        error: 'Failed to post evidence',
+        code: 'DEPENDENCY_TIMEOUT',
+        retryable: true,
+        context,
+      });
+    }
+    logDependencyError('Error posting evidence', context, error);
     res.status(500).json({ error: 'Failed to post evidence' });
   }
 };
@@ -334,19 +642,50 @@ const listEvidence = async (req, res) => {
 };
 
 const autoResolve = async (req, res) => {
+  const dispute = req.dispute;
+  const context = buildTrustFiContext(req, dispute);
   try {
-    const dispute = req.dispute;
+    const marker = beginInFlightOperation('autoResolve.update', context);
 
-    const resolution = await prisma.dispute.update({
-      where: { id: dispute.id },
-      data: {
-        resolvedAt: new Date(),
-        resolvedBy: 'system',
-        resolutionType: 'AUTO',
-        autoResolved: true,
-        resolution: 'Automatically resolved based on evidence and contract terms',
-      },
-    });
+    let resolution;
+    try {
+      resolution = await withDependencyTimeout(
+        'prisma.dispute.update',
+        () =>
+          prisma.dispute.update({
+            where: { id: dispute.id },
+            data: {
+              resolvedAt: new Date(),
+              resolvedBy: 'system',
+              resolutionType: 'AUTO',
+              autoResolved: true,
+              resolution: 'Automatically resolved based on evidence and contract terms',
+            },
+          }),
+        context,
+      );
+    } catch (updateError) {
+      if (updateError?.code === 'DEPENDENCY_TIMEOUT') {
+        const { reconciled, persisted } = await reconcileInFlightOperation(
+          'autoResolve.update',
+          context,
+          marker,
+          () =>
+            prisma.dispute.findFirst({
+              where: {
+                id: dispute.id,
+                tenantId: req.tenant.id,
+                resolvedAt: { not: null },
+                resolutionType: 'AUTO',
+              },
+            }),
+        );
+        if (reconciled && persisted) {
+          resolution = persisted;
+        }
+      }
+      if (!resolution) throw updateError;
+    }
 
     broadcastToDispute(dispute.id, {
       type: 'dispute_resolved',
@@ -360,7 +699,16 @@ const autoResolve = async (req, res) => {
       resolution,
     });
   } catch (error) {
-    console.error('Error auto-resolving dispute:', error);
+    if (error?.code === 'DEPENDENCY_TIMEOUT') {
+      logDependencyError('Error auto-resolving dispute (dependency timeout)', context, error);
+      return res.status(503).json({
+        error: 'Failed to auto-resolve dispute',
+        code: 'DEPENDENCY_TIMEOUT',
+        retryable: true,
+        context,
+      });
+    }
+    logDependencyError('Error auto-resolving dispute', context, error);
     res.status(500).json({ error: 'Failed to auto-resolve dispute' });
   }
 };
@@ -420,10 +768,25 @@ const postAppeal = async (req, res) => {
       });
     }
 
+    const appealContext = buildTrustFiContext(req, dispute);
+
     // Enforce appeal deadline window
     try {
-      validateAppealDeadline(dispute, submittedAt);
+      await withDependencyTimeout(
+        'disputeResolution.validateAppealDeadline',
+        () => validateAppealDeadline(dispute, submittedAt),
+        appealContext,
+      );
     } catch (deadlineError) {
+      if (deadlineError?.code === 'DEPENDENCY_TIMEOUT') {
+        logDependencyError('Appeal deadline check timed out', appealContext, deadlineError);
+        return res.status(503).json({
+          error: 'Failed to post appeal',
+          code: 'DEPENDENCY_TIMEOUT',
+          retryable: true,
+          context: appealContext,
+        });
+      }
       return res.status(400).json({
         error: deadlineError.message,
         code: deadlineError.code || 'APPEAL_DEADLINE_EXPIRED',
@@ -432,12 +795,17 @@ const postAppeal = async (req, res) => {
     }
 
     // Check if participant has already appealed
-    const existingAppeal = await prisma.disputeAppeal.findFirst({
-      where: {
-        disputeId: dispute.id,
-        appealedBy: userAddress,
-      },
-    });
+    const existingAppeal = await withDependencyTimeout(
+      'prisma.disputeAppeal.findFirst',
+      () =>
+        prisma.disputeAppeal.findFirst({
+          where: {
+            disputeId: dispute.id,
+            appealedBy: userAddress,
+          },
+        }),
+      appealContext,
+    );
     if (existingAppeal) {
       return res.status(400).json({
         error: 'You have already submitted an appeal for this dispute',
@@ -445,14 +813,46 @@ const postAppeal = async (req, res) => {
       });
     }
 
-    const appeal = await prisma.disputeAppeal.create({
-      data: {
-        tenantId: req.tenant?.id || dispute.tenantId,
-        disputeId: dispute.id,
-        appealedBy: userAddress,
-        reason: reason.trim(),
-      },
+    const marker = beginInFlightOperation('postAppeal.create', appealContext, {
+      appealedBy: userAddress,
     });
+
+    let appeal;
+    try {
+      appeal = await withDependencyTimeout(
+        'prisma.disputeAppeal.create',
+        () =>
+          prisma.disputeAppeal.create({
+            data: {
+              tenantId: req.tenant?.id || dispute.tenantId,
+              disputeId: dispute.id,
+              appealedBy: userAddress,
+              reason: reason.trim(),
+            },
+          }),
+        appealContext,
+      );
+    } catch (createError) {
+      if (createError?.code === 'DEPENDENCY_TIMEOUT') {
+        const { reconciled, persisted } = await reconcileInFlightOperation(
+          'postAppeal.create',
+          appealContext,
+          marker,
+          () =>
+            prisma.disputeAppeal.findFirst({
+              where: {
+                disputeId: dispute.id,
+                appealedBy: userAddress,
+                reason: reason.trim(),
+              },
+            }),
+        );
+        if (reconciled && persisted) {
+          appeal = persisted;
+        }
+      }
+      if (!appeal) throw createError;
+    }
 
     broadcastToDispute(dispute.id, {
       type: 'appeal_filed',
@@ -472,6 +872,16 @@ const postAppeal = async (req, res) => {
         error: error.message,
         code: error.code,
         deadline: error.deadline ? error.deadline.toISOString() : undefined,
+      });
+    }
+    if (error?.code === 'DEPENDENCY_TIMEOUT') {
+      const appealContext = buildTrustFiContext(req, req.dispute);
+      logDependencyError('Error posting appeal (dependency timeout)', appealContext, error);
+      return res.status(503).json({
+        error: 'Failed to post appeal',
+        code: 'DEPENDENCY_TIMEOUT',
+        retryable: true,
+        context: appealContext,
       });
     }
     console.error('Error posting appeal:', error);
@@ -496,21 +906,65 @@ const patchAppeal = async (req, res) => {
       return res.status(404).json({ error: 'Appeal not found' });
     }
 
-    const updatedAppeal = await prisma.disputeAppeal.update({
-      where: { id: appeal.id },
-      data: {
-        status,
-        reviewNotes,
-        reviewedBy: userAddress,
-        resolvedAt: status === 'approved' || status === 'rejected' ? new Date() : null,
-      },
+    const context = buildTrustFiContext(req, null, null, { disputeId: appeal.disputeId });
+    const marker = beginInFlightOperation('patchAppeal.update', context, {
+      appealId: appeal.id,
+      status,
     });
+
+    let updatedAppeal;
+    try {
+      updatedAppeal = await withDependencyTimeout(
+        'prisma.disputeAppeal.update',
+        () =>
+          prisma.disputeAppeal.update({
+            where: { id: appeal.id },
+            data: {
+              status,
+              reviewNotes,
+              reviewedBy: userAddress,
+              resolvedAt: status === 'approved' || status === 'rejected' ? new Date() : null,
+            },
+          }),
+        context,
+      );
+    } catch (updateError) {
+      if (updateError?.code === 'DEPENDENCY_TIMEOUT') {
+        const { reconciled, persisted } = await reconcileInFlightOperation(
+          'patchAppeal.update',
+          context,
+          marker,
+          () =>
+            prisma.disputeAppeal.findFirst({
+              where: {
+                id: appeal.id,
+                tenantId: req.tenant.id,
+                status,
+              },
+            }),
+        );
+        if (reconciled && persisted) {
+          updatedAppeal = persisted;
+        }
+      }
+      if (!updatedAppeal) throw updateError;
+    }
 
     res.json({
       message: 'Appeal updated successfully',
       appeal: updatedAppeal,
     });
   } catch (error) {
+    if (error?.code === 'DEPENDENCY_TIMEOUT') {
+      const context = buildTrustFiContext(req, null, null, { disputeId: req.params?.appealId });
+      logDependencyError('Error updating appeal (dependency timeout)', context, error);
+      return res.status(503).json({
+        error: 'Failed to update appeal',
+        code: 'DEPENDENCY_TIMEOUT',
+        retryable: true,
+        context,
+      });
+    }
     console.error('Error updating appeal:', error);
     res.status(500).json({ error: 'Failed to update appeal' });
   }
@@ -580,10 +1034,19 @@ const verifyEvidence = async (req, res) => {
 
     const ids = (Array.isArray(evidenceIds) ? evidenceIds : [evidenceIds]).map(Number);
 
-    const records = await prisma.disputeEvidence.findMany({
-      where: { id: { in: ids } },
-      select: { id: true, fileHash: true, merkleRoot: true, filename: true },
+    const context = buildTrustFiContext(req, req.dispute, null, {
+      disputeId: req.dispute?.id ?? req.params?.id ?? null,
     });
+
+    const records = await withDependencyTimeout(
+      'prisma.disputeEvidence.findMany',
+      () =>
+        prisma.disputeEvidence.findMany({
+          where: { id: { in: ids } },
+          select: { id: true, fileHash: true, merkleRoot: true, filename: true },
+        }),
+      context,
+    );
 
     if (records.length !== files.length) {
       return res.status(400).json({ error: 'File count must match evidenceIds count' });
@@ -609,6 +1072,18 @@ const verifyEvidence = async (req, res) => {
       rootMatch,
     });
   } catch (err) {
+    if (err?.code === 'DEPENDENCY_TIMEOUT') {
+      const context = buildTrustFiContext(req, req.dispute, null, {
+        disputeId: req.dispute?.id ?? req.params?.id ?? null,
+      });
+      logDependencyError('Error verifying evidence (dependency timeout)', context, err);
+      return res.status(503).json({
+        error: err.message,
+        code: 'DEPENDENCY_TIMEOUT',
+        retryable: true,
+        context,
+      });
+    }
     return res.status(500).json({ error: err.message });
   }
 };
@@ -654,6 +1129,17 @@ function generateResolutionRecommendation(dispute, evidence) {
 
   return recommendation;
 }
+
+export {
+  buildTrustFiContext,
+  withDependencyTimeout,
+  reconcileInFlightOperation,
+  DependencyTimeoutError,
+  InvalidInputError,
+  isRetryableDependencyError,
+  DEPENDENCY_TIMEOUT_MS,
+  DEPENDENCY_MAX_RETRIES,
+};
 
 export default {
   listDisputes,

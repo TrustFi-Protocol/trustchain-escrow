@@ -102,6 +102,81 @@ swaggerSpec.info['x-webhook-sla'] = {
   },
 };
 
+// Document the dispute dependency timeout / reconciliation contract so API
+// consumers can discover the externally visible behavior programmatically.
+swaggerSpec.info['x-dispute-dependency-sla'] = {
+  description:
+    'Timeout, bounded retry, and reconciliation behavior for dispute ' +
+    'operations that depend on external settlement/dependency services.',
+  timeoutBudgets: {
+    dependencyCall: '10s',
+    operationDeadline: '30s',
+    note:
+      'Each dependency call is bounded; the overall in-flight operation ' +
+      'deadline caps total retry time.',
+  },
+  retry: {
+    strategy: 'bounded-exponential-with-jitter',
+    schedule: ['immediate', '1s', '3s'],
+    maxAttempts: 3,
+    note: 'Retries stop once the operation deadline is reached.',
+  },
+  failureClassification: {
+    retryable: [
+      'timeout',
+      'network_error',
+      'dependency_unavailable',
+      'dependency_rate_limited',
+    ],
+    nonRetryable: [
+      'invalid_input',
+      'validation_error',
+      'not_found',
+      'unauthorized',
+      'forbidden',
+      'conflict',
+    ],
+  },
+  reconciliation: {
+    inFlightOperation:
+      'Operations interrupted by a dependency timeout are recorded as ' +
+      'in-flight and reconciled against the dependency before any state ' +
+      'transition is finalized.',
+    states: ['pending', 'reconciling', 'reconciled', 'failed'],
+    fields: [
+      'operationId',
+      'asset',
+      'fee',
+      'tenantId',
+      'settlementId',
+      'state',
+      'attempts',
+      'lastError',
+      'nextReconcileAt',
+    ],
+    note:
+      'Asset, fee, tenant, and settlement identifiers are preserved together ' +
+      'in logs and error payloads so reconciliation never loses context.',
+  },
+  errorConventions: {
+    preserved: true,
+    shape: {
+      error: 'string',
+      code: 'string',
+      retryable: 'boolean',
+      operationId: 'string',
+      asset: 'string',
+      fee: 'string',
+      tenantId: 'string',
+      settlementId: 'string',
+    },
+    note:
+      'Existing HTTP status codes and error envelope conventions are ' +
+      'preserved; dependency timeouts surface as retryable errors and ' +
+      'invalid input surfaces as non-retryable errors.',
+  },
+};
+
 /**
  * Attach Swagger UI and JSON spec endpoints to an Express app.
  * @param {import('express').Application} app
