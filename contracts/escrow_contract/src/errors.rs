@@ -122,6 +122,8 @@ pub enum EcErr {
     DexNotConfigured = 97,
     /// The arbiter fee in basis points is invalid.
     ArbiterFeeBpsInvalid = 98,
+    /// The caller is not authorized to record a DEX swap for this escrow.
+    DexSwapUnauthorized = 99,
 }
 
 /// Public error type surfaced to callers and documented in `docs/error-codes.md`.

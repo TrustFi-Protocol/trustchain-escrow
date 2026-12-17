@@ -107,6 +107,8 @@ mod boundary_view_tests;
 mod gas_profiling;
 mod property_invariant_tests;
 mod reentrancy_guard_tests;
+#[cfg(test)]
+mod record_dex_swap_tests;
 mod self_escrow_tests;
 mod set_max_milestones_boundary_tests;
 mod slippage_tests;
