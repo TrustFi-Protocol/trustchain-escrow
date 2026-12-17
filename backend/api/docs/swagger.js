@@ -102,6 +102,71 @@ swaggerSpec.info['x-webhook-sla'] = {
   },
 };
 
+// Document the cross-cutting TrustFi operational contract (dependency timeout
+// metrics, in-flight retry/timeout/reconciliation semantics, and the standard
+// dependency-failure error envelope) so consumers can discover it alongside
+// the existing webhook SLA. Additive only — existing paths/schemas unchanged.
+swaggerSpec.info['x-trustfi-operations'] = {
+  dependencyTimeoutMetrics: {
+    metric: 'trustfi_dependency_timeout_total',
+    description:
+      'Structured counter emitted whenever a downstream dependency call times out. ' +
+      'Aligned with backend/lib/metrics.js and docs/monitoring/metrics.md.',
+    labels: ['asset', 'fee', 'tenant', 'settlement'],
+    labelContext:
+      'asset, fee, tenant, and settlement identifiers are always emitted together ' +
+      'so timeout events can be correlated across the multi-asset settlement flow.',
+    additionalLabels: ['dependency', 'operation'],
+  },
+  inFlightOperation: {
+    retry: {
+      strategy: 'exponential-with-jitter',
+      maxAttempts: 3,
+      schedule: ['immediate', '1s', '5s'],
+      idempotencyKeyRequired: true,
+    },
+    timeout: {
+      defaultMs: 10000,
+      onTimeout: 'abort-and-record-metric',
+      metric: 'trustfi_dependency_timeout_total',
+    },
+    reconciliation: {
+      states: ['in_flight', 'reconciling', 'settled', 'failed'],
+      description:
+        'Operations left in-flight after a dependency timeout are reconciled ' +
+        'against the settlement record before being marked failed; no silent data loss.',
+      onUnresolved: 'mark-failed-with-context',
+    },
+  },
+  dependencyErrorEnvelope: {
+    description: 'Standard error envelope returned on dependency failures.',
+    schema: {
+      type: 'object',
+      required: ['error'],
+      properties: {
+        error: {
+          type: 'object',
+          required: ['code', 'message'],
+          properties: {
+            code: { type: 'string', example: 'DEPENDENCY_TIMEOUT' },
+            message: { type: 'string' },
+            retryable: { type: 'boolean' },
+            context: {
+              type: 'object',
+              properties: {
+                asset: { type: 'string' },
+                fee: { type: 'string' },
+                tenant: { type: 'string' },
+                settlement: { type: 'string' },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+};
+
 /**
  * Attach Swagger UI and JSON spec endpoints to an Express app.
  * @param {import('express').Application} app

@@ -4,6 +4,46 @@
  *   get:
  *     tags: [Events]
  *     summary: List all indexed Stellar contract events (paginated)
+ *     description: >
+ *       Returns indexed Stellar contract events. For TrustFi multi-asset flows,
+ *       events carry asset, fee, tenant, and settlement identifiers together so
+ *       downstream consumers can reconcile per-asset settlement state.
+ *
+ *       **Cache invalidation on retry**
+ *
+ *       Event list responses are cached per query scope. When an in-flight
+ *       operation is retried, the following cache key prefixes are invalidated
+ *       before the retry is issued, scoped by the TrustFi context identifiers
+ *       (`asset`, `fee`, `tenant`, `settlement`):
+ *
+ *       - `events:list:{tenant}:{asset}:{settlement}` — invalidated on every
+ *         retry attempt and on reconciliation completion.
+ *       - `events:escrow:{escrowId}:{tenant}:{asset}` — invalidated when a
+ *         retry targets an escrow-scoped query.
+ *       - `events:stats:{tenant}:{asset}:{fee}` — invalidated once a retry
+ *         succeeds or a reconciliation pass confirms settlement state.
+ *
+ *       Cache entries are never invalidated across tenants; a retry for one
+ *       tenant must not evict another tenant's cached pages.
+ *
+ *       **Retry, timeout, and reconciliation**
+ *
+ *       - Retries use exponential backoff (`min(base * 2^(n-1), max)`, base 1s,
+ *         max 5 minutes) and are abandoned after the configured maximum attempts
+ *         (default 5).
+ *       - Each in-flight request has a timeout budget of 15s; a retry that would
+ *         exceed the remaining budget fails fast with the standard error envelope.
+ *       - In-flight operations are reconciled against the indexer ledger cursor;
+ *         events observed during a retry are merged, never dropped, and the
+ *         reconciliation result is logged with the TrustFi context identifiers.
+ *
+ *       **Errors**
+ *
+ *       All 4xx/5xx responses use the standard error envelope produced by
+ *       `backend/api/middleware/responseEnvelope.js` and `backend/lib/httpErrors.js`.
+ *       The error payload and corresponding logs include the TrustFi context
+ *       identifiers (`asset`, `fee`, `tenant`, `settlement`) together, so failed
+ *       or retried operations remain traceable per asset and settlement.
  *     parameters:
  *       - name: eventType
  *         in: query
@@ -43,8 +83,26 @@
  *                       type: array
  *                       items:
  *                         $ref: '#/components/schemas/ContractEvent'
+ *       400:
+ *         description: >
+ *           Invalid query input. Returned using the standard error envelope
+ *           (`backend/api/middleware/responseEnvelope.js` / `backend/lib/httpErrors.js`)
+ *           with the TrustFi context identifiers (`asset`, `fee`, `tenant`,
+ *           `settlement`) included together in the error payload and logs.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/ErrorEnvelope'
  *       500:
- *         $ref: '#/components/responses/InternalError'
+ *         description: >
+ *           Dependency or indexing failure. Returned using the standard error
+ *           envelope with the TrustFi context identifiers included together in
+ *           the error payload and logs. In-flight operations are reconciled on
+ *           retry; no events are silently dropped.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/ErrorEnvelope'
  *
  * /api/events/types:
  *   get:
@@ -174,6 +232,29 @@
  *       threshold is reached it transitions to `open` (delivery paused). After the
  *       cooldown elapses it moves to `half-open`, allowing a single probe delivery;
  *       a success closes the breaker, a failure reopens it.
+ *
+ *       **TrustFi multi-asset retry and cache invalidation**
+ *
+ *       For TrustFi multi-asset deliveries, each in-flight delivery is tracked
+ *       with its asset, fee, tenant, and settlement identifiers. On retry:
+ *
+ *       - Cache key prefixes `webhooks:status:{tenant}:{asset}:{settlement}` and
+ *         `webhooks:delivery:{tenant}:{asset}:{fee}:{settlement}` are invalidated
+ *         before the retry attempt is scheduled, and again when reconciliation
+ *         confirms the delivery outcome.
+ *       - Retries follow the exponential backoff above within a 15s per-attempt
+ *         timeout budget; attempts exceeding the budget fail with the standard
+ *         error envelope.
+ *       - In-flight deliveries are reconciled after a breaker cooldown or
+ *         half-open probe: deliveries confirmed by the receiver are marked
+ *         delivered, unconfirmed deliveries are re-queued, and none are dropped.
+ *
+ *       **Errors**
+ *
+ *       All 4xx/5xx responses use the standard error envelope produced by
+ *       `backend/api/middleware/responseEnvelope.js` and `backend/lib/httpErrors.js`.
+ *       The error payload and logs include the TrustFi context identifiers
+ *       (`asset`, `fee`, `tenant`, `settlement`) together.
  *     responses:
  *       200:
  *         description: Current webhook delivery status
@@ -181,8 +262,25 @@
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/WebhookDeliveryStatus'
+ *       400:
+ *         description: >
+ *           Invalid query input. Returned using the standard error envelope with
+ *           the TrustFi context identifiers included together in the error
+ *           payload and logs.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/ErrorEnvelope'
  *       500:
- *         $ref: '#/components/responses/InternalError'
+ *         description: >
+ *           Dependency failure while reading delivery state. Returned using the
+ *           standard error envelope with the TrustFi context identifiers included
+ *           together in the error payload and logs. In-flight deliveries are
+ *           reconciled on retry without silent data loss.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/ErrorEnvelope'
  *
  * components:
  *   schemas:
@@ -269,4 +367,59 @@
  *           format: date-time
  *           nullable: true
  *           description: Timestamp of the most recent successful delivery.
+ *         trustfiContext:
+ *           $ref: '#/components/schemas/TrustFiContext'
+ *     TrustFiContext:
+ *       type: object
+ *       description: >
+ *         TrustFi multi-asset context identifiers. These identifiers are kept
+ *         together in logs, cache keys, and error payloads so retries and
+ *         reconciliation remain scoped to a single asset, fee, tenant, and
+ *         settlement.
+ *       properties:
+ *         asset:
+ *           type: string
+ *           description: Asset identifier (e.g. Stellar asset code or contract address).
+ *           example: "USDC"
+ *         fee:
+ *           type: string
+ *           description: Fee identifier or fee configuration reference.
+ *           example: "fee-standard"
+ *         tenant:
+ *           type: string
+ *           description: Tenant identifier owning the operation.
+ *           example: "tenant-123"
+ *         settlement:
+ *           type: string
+ *           description: Settlement identifier for the in-flight operation.
+ *           example: "settlement-456"
+ *     ErrorEnvelope:
+ *       type: object
+ *       description: >
+ *         Standard error envelope produced by
+ *         `backend/api/middleware/responseEnvelope.js` and
+ *         `backend/lib/httpErrors.js`. All 4xx/5xx responses use this shape.
+ *       properties:
+ *         success:
+ *           type: boolean
+ *           example: false
+ *         error:
+ *           type: object
+ *           properties:
+ *             code:
+ *               type: string
+ *               description: Stable machine-readable error code.
+ *               example: "INTERNAL_ERROR"
+ *             message:
+ *               type: string
+ *               example: "Dependency failure while processing request"
+ *             details:
+ *               type: object
+ *               description: Optional additional error details.
+ *             trustfiContext:
+ *               $ref: '#/components/schemas/TrustFiContext'
+ *         requestId:
+ *           type: string
+ *           description: Correlation identifier for logs and reconciliation.
+ *           example: "req_abc123"
  */

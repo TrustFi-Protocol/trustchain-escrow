@@ -4,6 +4,23 @@
  *   get:
  *     tags: [Users]
  *     summary: Get user profile (reputation + recent escrows)
+ *     description: |
+ *       Returns the user's reputation record and recent escrows.
+ *
+ *       **Dependency timeout path:** When a downstream dependency (database,
+ *       Stellar/Horizon, or settlement service) times out, the request is
+ *       aborted after the configured timeout and the in-flight operation is
+ *       retried with bounded backoff (max 2 retries, idempotent reads only).
+ *       Structured metrics are emitted with asset, fee, tenant, and settlement
+ *       identifiers kept together as labels:
+ *       - `http_request_timeouts_total{route,method,dependency,asset,fee,tenant,settlement}`
+ *       - `errors_total{route,method,code,asset,fee,tenant,settlement}`
+ *
+ *       If retries are exhausted, a `504` (or `500` for unexpected failures) is
+ *       returned using the standard error envelope, including the contextual
+ *       identifiers (`asset`, `fee`, `tenant`, `settlement`) together so the
+ *       operation can be reconciled without silent data loss. No partial
+ *       profile data is returned on timeout.
  *     security:
  *       - BearerAuth: []
  *     parameters:
@@ -45,11 +62,39 @@
  *         $ref: '#/components/responses/Unauthorized'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       504:
+ *         description: |
+ *           Dependency timeout after bounded retries. The standard error
+ *           envelope is returned with `asset`, `fee`, `tenant`, and
+ *           `settlement` identifiers together for reconciliation; no partial
+ *           data is returned.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               error: "Dependency timeout"
+ *               code: "DEPENDENCY_TIMEOUT"
+ *               asset: "USDC"
+ *               fee: "100"
+ *               tenant: "tenant-1"
+ *               settlement: "settlement-1"
  *
  * /api/users/{address}/escrows:
  *   get:
  *     tags: [Users]
  *     summary: List escrows for a user (paginated)
+ *     description: |
+ *       Lists escrows for the user with pagination and optional role/status
+ *       filters.
+ *
+ *       **Dependency timeout path:** Downstream reads are bounded by the
+ *       configured timeout and retried (max 2 retries, idempotent reads only).
+ *       Timeouts emit `http_request_timeouts_total` and `errors_total` with
+ *       `asset`, `fee`, `tenant`, and `settlement` labels kept together. On
+ *       exhausted retries a `504` is returned using the standard error envelope
+ *       with those identifiers included; no partial page is returned and no
+ *       data is silently dropped.
  *     security:
  *       - BearerAuth: []
  *     parameters:
@@ -86,11 +131,29 @@
  *         $ref: '#/components/responses/Unauthorized'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       504:
+ *         description: |
+ *           Dependency timeout after bounded retries. Standard error envelope
+ *           with `asset`, `fee`, `tenant`, and `settlement` identifiers
+ *           together; no partial data is returned.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *
  * /api/users/{address}/stats:
  *   get:
  *     tags: [Users]
  *     summary: Get aggregated stats for a user
+ *     description: |
+ *       Returns aggregated escrow statistics for the user.
+ *
+ *       **Dependency timeout path:** Aggregation reads are bounded by the
+ *       configured timeout and retried (max 2 retries, idempotent reads only).
+ *       Timeouts emit `http_request_timeouts_total` and `errors_total` with
+ *       `asset`, `fee`, `tenant`, and `settlement` labels kept together. On
+ *       exhausted retries a `504` is returned using the standard error envelope
+ *       with those identifiers included; no partial statistics are returned.
  *     security:
  *       - BearerAuth: []
  *     parameters:
@@ -127,11 +190,29 @@
  *         $ref: '#/components/responses/Unauthorized'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       504:
+ *         description: |
+ *           Dependency timeout after bounded retries. Standard error envelope
+ *           with `asset`, `fee`, `tenant`, and `settlement` identifiers
+ *           together; no partial data is returned.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *
  * /api/users/{address}/export:
  *   get:
  *     tags: [Users]
  *     summary: Export all user data as JSON
+ *     description: |
+ *       Exports all user data as a JSON document.
+ *
+ *       **Dependency timeout path:** Export reads are bounded by the configured
+ *       timeout and retried (max 2 retries, idempotent reads only). Timeouts
+ *       emit `http_request_timeouts_total` and `errors_total` with `asset`,
+ *       `fee`, `tenant`, and `settlement` labels kept together. On exhausted
+ *       retries a `504` is returned using the standard error envelope with
+ *       those identifiers included; no partial export is returned.
  *     security:
  *       - BearerAuth: []
  *     parameters:
@@ -169,11 +250,29 @@
  *         $ref: '#/components/responses/Unauthorized'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       504:
+ *         description: |
+ *           Dependency timeout after bounded retries. Standard error envelope
+ *           with `asset`, `fee`, `tenant`, and `settlement` identifiers
+ *           together; no partial file is returned.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *
  * /api/users/{address}/export/file:
  *   get:
  *     tags: [Users]
  *     summary: Download user data as a file
+ *     description: |
+ *       Downloads the user data export as a JSON file.
+ *
+ *       **Dependency timeout path:** Export reads are bounded by the configured
+ *       timeout and retried (max 2 retries, idempotent reads only). Timeouts
+ *       emit `http_request_timeouts_total` and `errors_total` with `asset`,
+ *       `fee`, `tenant`, and `settlement` labels kept together. On exhausted
+ *       retries a `504` is returned using the standard error envelope with
+ *       those identifiers included; no partial file is streamed.
  *     security:
  *       - BearerAuth: []
  *     parameters:
@@ -189,11 +288,31 @@
  *         $ref: '#/components/responses/Unauthorized'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       504:
+ *         description: |
+ *           Dependency timeout after bounded retries. Standard error envelope
+ *           with `asset`, `fee`, `tenant`, and `settlement` identifiers
+ *           together; no partial file is returned.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *
  * /api/users/{address}/import:
  *   post:
  *     tags: [Users]
  *     summary: Import user data from a previously exported JSON payload
+ *     description: |
+ *       Imports user data from a previously exported JSON payload.
+ *
+ *       **Dependency timeout path:** Writes are bounded by the configured
+ *       timeout and are not blindly retried; an in-flight import that times out
+ *       is reconciled by re-reading the affected records before any retry, so
+ *       no data is silently lost or duplicated. Timeouts emit
+ *       `http_request_timeouts_total` and `errors_total` with `asset`, `fee`,
+ *       `tenant`, and `settlement` labels kept together. On exhausted retries
+ *       a `504` is returned using the standard error envelope with those
+ *       identifiers included so the operation can be reconciled.
  *     security:
  *       - BearerAuth: []
  *     parameters:
@@ -235,4 +354,13 @@
  *         $ref: '#/components/responses/Unauthorized'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       504:
+ *         description: |
+ *           Dependency timeout after bounded retries. Standard error envelope
+ *           with `asset`, `fee`, `tenant`, and `settlement` identifiers
+ *           together; the import can be reconciled without silent data loss.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  */
