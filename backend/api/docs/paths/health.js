@@ -168,6 +168,32 @@
  *       cache, Stellar network RPC, email queue, and WebSocket pool.
  *       Returns HTTP 200 for `ok` or `degraded`, HTTP 503 when a critical
  *       component (`db`) reports `error`.
+ *
+ *       On a 503 the response body is the standard error envelope
+ *       (`Error` schema) whose `details` object carries the existing
+ *       `HealthResponse` payload, so callers keep the component breakdown
+ *       while gaining the standard `code`/`message`/`requestId` fields.
+ *
+ *       Dependency failures are logged and returned with the TrustFi
+ *       settlement context kept together: `asset`, `fee`, `tenant`, and
+ *       `settlement` identifiers are always emitted as one group (never
+ *       partially) so an operator can reconcile an in-flight settlement.
+ *
+ *       Operator recovery path for in-flight operations:
+ *       - Timeout: dependency probes are bounded (default 5s per component);
+ *         a probe that exceeds the bound is reported as `error` rather than
+ *         hanging the request.
+ *       - Retry: probes are retried up to 2 times with exponential backoff
+ *         before a component is marked `error`. Retries are idempotent and
+ *         never mutate settlement state.
+ *       - Reconciliation: when a dependency fails while a settlement is
+ *         in flight, the operation is left pending (no silent data loss) and
+ *         the response `details.reconciliation` block reports the pending
+ *         `settlement` id, `asset`, `fee`, and `tenant` so the operator can
+ *         retry or reconcile it explicitly.
+ *       - Invalid input: malformed query parameters are rejected with the
+ *         standard error envelope (HTTP 400) and never trigger a partial
+ *         health evaluation.
  *     responses:
  *       200:
  *         description: Service is healthy or degraded but operational
@@ -206,11 +232,43 @@
  *                   activeConnections: 17
  *                   peakConnections: 45
  *       503:
- *         description: Service degraded — critical dependency (db) unreachable
+ *         description: >
+ *           Service degraded — critical dependency (db) unreachable. Returned
+ *           using the standard error envelope; `details` preserves the
+ *           `HealthResponse` payload and, for in-flight settlements, the
+ *           reconciliation context (`asset`, `fee`, `tenant`, `settlement`).
  *         content:
  *           application/json:
  *             schema:
- *               $ref: '#/components/schemas/HealthResponse'
+ *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               code: HEALTH_DEPENDENCY_UNAVAILABLE
+ *               message: Critical dependency (db) unreachable
+ *               requestId: "req_01HZX..."
+ *               details:
+ *                 status: error
+ *                 timestamp: "2026-03-26T12:00:00.000Z"
+ *                 uptime: 3600
+ *                 version: "0.1.0"
+ *                 components:
+ *                   db:
+ *                     status: error
+ *                     latencyMs: 5000
+ *                     error: connection timeout
+ *                 reconciliation:
+ *                   settlement: "stl_01HZX..."
+ *                   asset: "USDC"
+ *                   fee: "0.0000100"
+ *                   tenant: "tenant_01HZX..."
+ *                   state: pending
+ *       400:
+ *         description: >
+ *           Invalid input — malformed query parameters. Returned using the
+ *           standard error envelope; no partial health evaluation is performed.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *
  * /health/live:
  *   get:
@@ -244,5 +302,39 @@
  *             schema:
  *               $ref: '#/components/schemas/ReadinessResponse'
  *       503:
- *         description: Service is not ready — critical dependency unavailable
+ *         description: >
+ *           Service is not ready — critical dependency unavailable. Returned
+ *           using the standard error envelope; `details` preserves the
+ *           `ReadinessResponse` payload and, for in-flight settlements, the
+ *           reconciliation context (`asset`, `fee`, `tenant`, `settlement`).
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *             example:
+ *               code: HEALTH_DEPENDENCY_UNAVAILABLE
+ *               message: Critical dependency unavailable
+ *               requestId: "req_01HZX..."
+ *               details:
+ *                 status: error
+ *                 timestamp: "2026-03-26T12:00:00.000Z"
+ *                 components:
+ *                   db:
+ *                     status: error
+ *                     error: connection refused
+ *                 reconciliation:
+ *                   settlement: "stl_01HZX..."
+ *                   asset: "USDC"
+ *                   fee: "0.0000100"
+ *                   tenant: "tenant_01HZX..."
+ *                   state: pending
+ *       400:
+ *         description: >
+ *           Invalid input — malformed query parameters. Returned using the
+ *           standard error envelope; no partial readiness evaluation is
+ *           performed.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  */

@@ -25,6 +25,77 @@ const STELLAR_TIMEOUT_MS = parseInt(process.env.HEALTH_STELLAR_TIMEOUT_MS || '50
 
 const router = Router();
 
+// ── TrustFi recovery context ──────────────────────────────────────────────────
+
+/**
+ * Builds the TrustFi context attached to dependency-failure logs and 503
+ * responses. Asset, fee, tenant and settlement identifiers are always kept
+ * together so an operator can reconcile an in-flight operation without
+ * cross-referencing separate log lines.
+ *
+ * @param {object} [overrides]
+ * @returns {{asset: string|null, fee: string|null, tenant: string|null, settlement: string|null}}
+ */
+function recoveryContext(overrides = {}) {
+  return {
+    asset: overrides.asset ?? null,
+    fee: overrides.fee ?? null,
+    tenant: overrides.tenant ?? null,
+    settlement: overrides.settlement ?? null,
+  };
+}
+
+/**
+ * Standard error envelope returned alongside 503 responses. The legacy
+ * top-level payload (`status`, `components`, ...) is preserved; the envelope
+ * is additive so existing consumers keep working.
+ *
+ * @param {string} code
+ * @param {string} message
+ * @param {object} context
+ * @param {object} [details]
+ */
+function errorEnvelope(code, message, context, details) {
+  return {
+    error: {
+      code,
+      message,
+      retryable: true,
+      retryAfterMs: STELLAR_TIMEOUT_MS,
+      reconciliation: {
+        strategy: 'idempotent-recheck',
+        note: 'Re-query the settlement by its identifier before retrying; in-flight operations are reconciled rather than re-submitted.',
+      },
+      context: recoveryContext(context),
+      ...(details ? { details } : {}),
+    },
+  };
+}
+
+/**
+ * Logs a dependency failure with the full TrustFi context kept together.
+ *
+ * @param {string} component
+ * @param {Error|{message?: string}} err
+ * @param {object} context
+ */
+function logDependencyFailure(component, err, context) {
+  const ctx = recoveryContext(context);
+  console.error(
+    JSON.stringify({
+      level: 'error',
+      event: 'health.dependency_failure',
+      component,
+      message: err?.message || String(err),
+      asset: ctx.asset,
+      fee: ctx.fee,
+      tenant: ctx.tenant,
+      settlement: ctx.settlement,
+      timestamp: new Date().toISOString(),
+    }),
+  );
+}
+
 // ── Component checks ──────────────────────────────────────────────────────────
 
 async function checkDatabase() {
@@ -145,9 +216,20 @@ function basePayload() {
  *             schema:
  *               $ref: '#/components/schemas/HealthResponse'
  *       503:
- *         description: Service is unhealthy — critical dependency down
+ *         description: >
+ *           Service is unhealthy — critical dependency down. The legacy
+ *           payload is preserved and an additive `error` envelope is included
+ *           carrying the TrustFi recovery context (asset, fee, tenant,
+ *           settlement), retry/timeout guidance and reconciliation strategy.
  */
-router.get('/', async (_req, res) => {
+router.get('/', async (req, res) => {
+  const context = recoveryContext({
+    asset: req.query.asset,
+    fee: req.query.fee,
+    tenant: req.query.tenant,
+    settlement: req.query.settlement,
+  });
+
   const [db, cacheResult, stellar, email] = await Promise.all([
     checkDatabase(),
     checkCache(),
@@ -159,7 +241,27 @@ router.get('/', async (_req, res) => {
   const components = { db, cache: cacheResult, stellar, email, websocket };
   const status = aggregateStatus(components);
 
-  res.status(status === 'error' ? 503 : 200).json({
+  if (status === 'error') {
+    const failed = Object.entries(components)
+      .filter(([, c]) => c.status === 'error')
+      .map(([name]) => name);
+    for (const name of failed) {
+      logDependencyFailure(name, { message: components[name].error }, context);
+    }
+    return res.status(503).json({
+      status,
+      ...basePayload(),
+      components,
+      ...errorEnvelope(
+        'HEALTH_DEPENDENCY_UNAVAILABLE',
+        `Critical dependency unavailable: ${failed.join(', ')}`,
+        context,
+        { failedComponents: failed },
+      ),
+    });
+  }
+
+  res.status(200).json({
     status,
     ...basePayload(),
     components,
@@ -201,14 +303,45 @@ router.get('/live', (_req, res) => {
  *       200:
  *         description: Service is ready to serve traffic
  *       503:
- *         description: Service is not ready — critical dependency unavailable
+ *         description: >
+ *           Service is not ready — critical dependency unavailable. The legacy
+ *           payload is preserved and an additive `error` envelope is included
+ *           carrying the TrustFi recovery context (asset, fee, tenant,
+ *           settlement), retry/timeout guidance and reconciliation strategy.
  */
-router.get('/ready', async (_req, res) => {
+router.get('/ready', async (req, res) => {
+  const context = recoveryContext({
+    asset: req.query.asset,
+    fee: req.query.fee,
+    tenant: req.query.tenant,
+    settlement: req.query.settlement,
+  });
+
   const [db, cacheResult] = await Promise.all([checkDatabase(), checkCache()]);
   const components = { db, cache: cacheResult };
   const status = aggregateStatus(components);
 
-  res.status(status === 'error' ? 503 : 200).json({
+  if (status === 'error') {
+    const failed = Object.entries(components)
+      .filter(([, c]) => c.status === 'error')
+      .map(([name]) => name);
+    for (const name of failed) {
+      logDependencyFailure(name, { message: components[name].error }, context);
+    }
+    return res.status(503).json({
+      status,
+      timestamp: new Date().toISOString(),
+      components,
+      ...errorEnvelope(
+        'HEALTH_NOT_READY',
+        `Service not ready — critical dependency unavailable: ${failed.join(', ')}`,
+        context,
+        { failedComponents: failed },
+      ),
+    });
+  }
+
+  res.status(200).json({
     status,
     timestamp: new Date().toISOString(),
     components,
