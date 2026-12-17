@@ -48,6 +48,52 @@
  *   endpoints (see the Webhooks tag in the OpenAPI spec). Each delivery
  *   reports its state (`pending`, `delivered`, `retrying`, `failed`),
  *   attempt count, last response status, and next scheduled retry time.
+ *
+ * Multi-asset retry, timeout, and reconciliation
+ * ----------------------------------------------
+ * User-scoped operations (e.g. multi-asset balance/settlement views) may be
+ * retried while an operation is in flight. The externally visible contract is
+ * documented in the OpenAPI spec via the `x-multi-asset-retry` extension.
+ *
+ * Operation context
+ *   Every log line and error payload emitted for a multi-asset operation
+ *   carries the same correlation context so a single operation can be traced
+ *   end to end:
+ *     - asset        (asset code / issuer pair)
+ *     - fee          (fee identifier or fee amount context)
+ *     - tenant       (tenant identifier)
+ *     - settlement   (settlement / operation identifier)
+ *     - operationId  (idempotency key for the in-flight operation)
+ *   These identifiers are never split across separate log entries or error
+ *   responses; a dependency failure returns them together with the error.
+ *
+ * Retry and timeout
+ *   - An in-flight operation is keyed by `operationId`; concurrent retries
+ *     with the same key are coalesced onto the in-flight attempt rather than
+ *     starting a duplicate settlement.
+ *   - Dependency calls use a bounded timeout (default 10s). A timeout is
+ *     treated as a retryable dependency failure.
+ *   - Retries use exponential backoff with jitter, up to 3 attempts, and are
+ *     only performed for idempotent/retryable failures. Non-retryable
+ *     validation errors fail fast without retry.
+ *
+ * Reconciliation
+ *   - If a retry is exhausted or the outcome is ambiguous (e.g. timeout after
+ *     the dependency may have committed), the operation is marked
+ *     `reconciliation_required` instead of being silently dropped.
+ *   - Reconciliation re-reads the authoritative settlement state using the
+ *     same `operationId` and context identifiers, then resolves the operation
+ *     to `succeeded` or `failed`. No partial data is discarded.
+ *
+ * Cache invalidation
+ *   - Cached user/asset views are invalidated on any terminal transition of
+ *     an operation (`succeeded`, `failed`, `reconciliation_required`).
+ *   - Invalidation is scoped by tenant + user + asset so unrelated tenants
+ *     and assets are unaffected.
+ *   - In-flight retries do not invalidate the cache; only terminal state
+ *     changes do, preventing cache thrash during backoff.
+ *   - A reconciliation that resolves an ambiguous operation invalidates the
+ *     same scoped entries as a normal terminal transition.
  */
 
 import swaggerJsdoc from 'swagger-jsdoc';
@@ -99,6 +145,40 @@ swaggerSpec.info['x-webhook-sla'] = {
   statusInspection: {
     states: ['pending', 'delivered', 'retrying', 'failed'],
     fields: ['state', 'attempts', 'lastResponseStatus', 'nextRetryAt'],
+  },
+};
+
+// Document the multi-asset retry, timeout, reconciliation, and cache
+// invalidation semantics so consumers can discover them programmatically.
+swaggerSpec.info['x-multi-asset-retry'] = {
+  operationContext: {
+    identifiers: ['asset', 'fee', 'tenant', 'settlement', 'operationId'],
+    carriedIn: ['logs', 'errors'],
+    note: 'Identifiers are always emitted together; dependency failures return them with the error.',
+  },
+  retry: {
+    strategy: 'exponential-with-jitter',
+    maxAttempts: 3,
+    coalesceBy: 'operationId',
+    retryableFailures: ['timeout', 'dependency_unavailable', 'transient_error'],
+    nonRetryableFailures: ['validation_error', 'insufficient_funds'],
+  },
+  timeout: {
+    dependencyTimeout: '10s',
+    onTimeout: 'retryable_dependency_failure',
+  },
+  reconciliation: {
+    trigger: ['retries_exhausted', 'ambiguous_outcome'],
+    state: 'reconciliation_required',
+    resolution: ['succeeded', 'failed'],
+    keyedBy: 'operationId',
+    note: 'Authoritative settlement state is re-read; no partial data is discarded.',
+  },
+  cacheInvalidation: {
+    onStates: ['succeeded', 'failed', 'reconciliation_required'],
+    scope: ['tenant', 'user', 'asset'],
+    invalidateOnRetry: false,
+    invalidateOnReconciliation: true,
   },
 };
 

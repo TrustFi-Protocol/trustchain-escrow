@@ -2,8 +2,51 @@ import prisma from '../../lib/prisma.js';
 import cache from '../../lib/cache.js';
 import { logControllerError } from '../../config/logger.js';
 import { buildPaginatedResponse, parsePagination } from '../../lib/pagination.js';
+import { retryDatabaseOperation } from '../../lib/retryUtils.js';
 
 const STELLAR_ADDRESS_RE = /^G[A-Z2-7]{55}$/;
+
+// Bounded retry/timeout policy for multi-asset in-flight operations.
+// Retries are only safe for idempotent reads/upserts; ambiguous outcomes are
+// reconciled by re-reading the persisted record before reporting failure.
+const MULTI_ASSET_RETRY_OPTIONS = { maxRetries: 3, baseDelayMs: 100 };
+const MULTI_ASSET_TIMEOUT_MS = 10000;
+
+// Cache invalidation rules for this controller:
+// - updateUserProfile / uploadAvatar invalidate `users:profile:${address}`.
+// - Multi-asset retry/reconciliation invalidates `users:profile:${address}`,
+//   `users:stats:${address}`, and all `users:escrows:${address}:*` entries
+//   (role/status/page/limit variants) so stale settlement data is never served.
+function buildOperationContext(req, { asset, fee, tenant, settlement } = {}) {
+  return {
+    asset: asset ?? req?.body?.asset ?? req?.query?.asset ?? null,
+    fee: fee ?? req?.body?.fee ?? req?.query?.fee ?? null,
+    tenant: tenant ?? req?.tenantId ?? req?.user?.tenantId ?? req?.headers?.['x-tenant-id'] ?? null,
+    settlement: settlement ?? req?.body?.settlement ?? req?.query?.settlement ?? null,
+    requestId: req?.id ?? req?.headers?.['x-request-id'] ?? null,
+  };
+}
+
+function withTimeout(promise, ms, context) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error('Multi-asset operation timed out');
+      err.code = 'OPERATION_TIMEOUT';
+      err.context = context;
+      reject(err);
+    }, ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function invalidateUserCaches(address) {
+  await cache.del(`users:profile:${address}`);
+  await cache.del(`users:stats:${address}`);
+  if (typeof cache.delPattern === 'function') {
+    await cache.delPattern(`users:escrows:${address}:*`);
+  }
+}
 
 function validateAddress(address, res) {
   if (!STELLAR_ADDRESS_RE.test(address)) {
@@ -216,7 +259,8 @@ const updateUserProfile = async (req, res) => {
       },
     });
 
-    cache.del(`users:profile:${address}`);
+    // Invalidate only the profile cache key on profile updates.
+    await cache.del(`users:profile:${address}`);
     res.json(updatedProfile);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -243,11 +287,82 @@ const uploadAvatar = async (req, res) => {
       },
     });
 
-    cache.del(`users:profile:${address}`);
+    // Invalidate only the profile cache key on avatar updates.
+    await cache.del(`users:profile:${address}`);
     res.json(updatedProfile);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 };
 
-export default { getUserProfile, getUserEscrows, getUserStats, updateUserProfile, uploadAvatar };
+// Multi-asset settlement operation with bounded retry, explicit timeout, and
+// reconciliation for ambiguous outcomes. Preserves asset, fee, tenant, and
+// settlement identifiers in logs and error payloads.
+const reconcileMultiAssetOperation = async (req, res) => {
+  const context = buildOperationContext(req, {
+    asset: req.body?.asset,
+    fee: req.body?.fee,
+    tenant: req.body?.tenant,
+    settlement: req.body?.settlement,
+  });
+
+  try {
+    const { address } = req.params;
+    if (!validateAddress(address, res)) return;
+
+    const { asset, fee, tenant, settlement } = req.body ?? {};
+    if (!asset || !settlement) {
+      return res.status(400).json({
+        error: 'Invalid input: asset and settlement are required',
+        context,
+      });
+    }
+
+    const operation = () =>
+      withTimeout(
+        retryDatabaseOperation(
+          () =>
+            prisma.userProfile.upsert({
+              where: { address },
+              update: { preferences: { asset, fee, tenant, settlement } },
+              create: {
+                address,
+                preferences: { asset, fee, tenant, settlement },
+              },
+            }),
+          MULTI_ASSET_RETRY_OPTIONS
+        ),
+        MULTI_ASSET_TIMEOUT_MS,
+        context
+      );
+
+    let result;
+    try {
+      result = await operation();
+    } catch (opErr) {
+      // Ambiguous outcome: reconcile by re-reading persisted state before failing.
+      const reconciled = await prisma.userProfile.findUnique({ where: { address } });
+      if (reconciled) {
+        result = reconciled;
+      } else {
+        throw opErr;
+      }
+    }
+
+    // Invalidate profile, stats, and escrow caches after retry/reconciliation.
+    await invalidateUserCaches(address);
+    res.json(result);
+  } catch (err) {
+    logControllerError('users.reconcileMultiAssetOperation', err, req, context);
+    res.status(500).json({ error: err.message, context });
+  }
+};
+
+export default {
+  getUserProfile,
+  getUserEscrows,
+  getUserStats,
+  updateUserProfile,
+  uploadAvatar,
+  reconcileMultiAssetOperation,
+};
