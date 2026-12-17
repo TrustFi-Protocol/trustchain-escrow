@@ -102,6 +102,57 @@ swaggerSpec.info['x-webhook-sla'] = {
   },
 };
 
+// Document the TrustFi operational contract (asset routing invariant) so
+// consumers can discover the shared context fields, error envelope, and
+// retry/timeout/reconciliation semantics for in-flight operations.
+swaggerSpec.info['x-trustfi-operations'] = {
+  contextFields: {
+    description:
+      'Asset, fee, tenant, and settlement identifiers are always kept together in logs and errors.',
+    fields: ['asset', 'fee', 'tenantId', 'settlementId'],
+  },
+  errorEnvelope: {
+    description:
+      'All TrustFi operational failures return the standard error envelope; invalid input and dependency failures never drop data silently.',
+    shape: {
+      success: false,
+      error: {
+        code: 'string',
+        message: 'string',
+        context: {
+          asset: 'string',
+          fee: 'string',
+          tenantId: 'string',
+          settlementId: 'string',
+        },
+      },
+    },
+  },
+  inFlightOperations: {
+    description:
+      'Retry, timeout, and reconciliation behavior for in-flight audit, health, and payment operations.',
+    retry: {
+      strategy: 'exponential-with-jitter',
+      maxAttempts: 3,
+      schedule: ['immediate', '2s', '10s'],
+    },
+    timeout: {
+      requestTimeout: '15s',
+      dependencyTimeout: '10s',
+    },
+    reconciliation: {
+      description:
+        'In-flight operations are reconciled against settlement state before being marked failed; unresolved operations remain pending for retry rather than being discarded.',
+      states: ['pending', 'in-flight', 'reconciling', 'settled', 'failed'],
+    },
+  },
+  paths: {
+    audit: 'backend/api/docs/paths/audit.js',
+    health: 'backend/api/docs/paths/health.js',
+    payments: 'backend/api/docs/paths/payments.js',
+  },
+};
+
 /**
  * Attach Swagger UI and JSON spec endpoints to an Express app.
  * @param {import('express').Application} app

@@ -24,6 +24,83 @@ export const RECONCILE_ACTOR = 'system:payment-reconciliation';
 const RECONCILABLE_STATUSES = ['Pending', 'Processing', 'Completed'];
 
 /**
+ * Retry/timeout policy for in-flight reconciliation operations.
+ *
+ * - Each batch attempt is bounded by `timeoutMs` so a hung dependency cannot
+ *   stall the reconciliation loop indefinitely.
+ * - Transient dependency failures are retried up to `maxRetries` times with
+ *   exponential backoff (`retryDelayMs * 2^attempt`).
+ * - When retries are exhausted the failure is surfaced (thrown) with full
+ *   asset/fee/tenant/settlement context so no reconciliation is silently lost.
+ */
+export const RECONCILIATION_RETRY_POLICY = Object.freeze({
+  maxRetries: 2,
+  retryDelayMs: 250,
+  timeoutMs: 10_000,
+});
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function withTimeout(promise, timeoutMs, context) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error('payment_reconciliation_timeout');
+      err.code = 'RECONCILIATION_TIMEOUT';
+      err.context = context;
+      reject(err);
+    }, timeoutMs);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function runWithRetry(operation, context, policy = RECONCILIATION_RETRY_POLICY) {
+  let lastError;
+  for (let attempt = 0; attempt <= policy.maxRetries; attempt += 1) {
+    try {
+      return await withTimeout(operation(), policy.timeoutMs, { ...context, attempt });
+    } catch (err) {
+      lastError = err;
+      log.error({
+        message: 'payment_reconciliation_attempt_failed',
+        ...context,
+        attempt,
+        errorCode: err?.code ?? null,
+        error: err?.message,
+      });
+      if (attempt < policy.maxRetries) {
+        await sleep(policy.retryDelayMs * 2 ** attempt);
+      }
+    }
+  }
+  const error = new Error('payment_reconciliation_failed');
+  error.code = 'RECONCILIATION_FAILED';
+  error.context = context;
+  error.cause = lastError;
+  throw error;
+}
+
+/**
+ * Builds the shared asset/fee/tenant/settlement context for a payment so that
+ * logs and audit records always carry the identifiers together.
+ */
+export function buildReconciliationContext(payment, monitor) {
+  return {
+    paymentId: payment.id,
+    txHash: payment.txHash,
+    asset: payment.asset ?? payment.assetCode ?? null,
+    assetIssuer: payment.assetIssuer ?? null,
+    fee: payment.fee ?? payment.feeAmount ?? null,
+    tenantId: payment.tenantId ?? null,
+    settlementId: payment.settlementId ?? payment.escrowId ?? null,
+    txStatus: monitor?.status ?? null,
+    errorCode: monitor?.errorCode ?? null,
+  };
+}
+
+/**
  * Returns the payment status implied by a monitor outcome, or null when the
  * current payment status is already consistent.
  */
@@ -51,20 +128,33 @@ function auditActionFor(status) {
  * @param {number} [opts.batchSize=100]
  * @returns {Promise<{ checked: number, updated: number, changes: Array<object> }>}
  */
-export async function reconcilePayments({ batchSize = 100 } = {}) {
-  const fetchedPayments = await prisma.payment.findMany({
-    where: { txHash: { not: null }, status: { in: RECONCILABLE_STATUSES } },
-    take: batchSize,
-    orderBy: { updatedAt: 'asc' },
-  });
+export async function reconcilePayments({
+  batchSize = 100,
+  retryPolicy = RECONCILIATION_RETRY_POLICY,
+} = {}) {
+  const fetchedPayments = await runWithRetry(
+    () =>
+      prisma.payment.findMany({
+        where: { txHash: { not: null }, status: { in: RECONCILABLE_STATUSES } },
+        take: batchSize,
+        orderBy: { updatedAt: 'asc' },
+      }),
+    { operation: 'fetch_payments', batchSize },
+    retryPolicy,
+  );
   const payments = fetchedPayments.filter((payment) =>
     isValidStellarTransactionHash(payment.txHash),
   );
   if (payments.length === 0) return { checked: 0, updated: 0, changes: [] };
 
-  const monitors = await prisma.transactionMonitor.findMany({
-    where: { txHash: { in: payments.map((p) => p.txHash) } },
-  });
+  const monitors = await runWithRetry(
+    () =>
+      prisma.transactionMonitor.findMany({
+        where: { txHash: { in: payments.map((p) => p.txHash) } },
+      }),
+    { operation: 'fetch_monitors', batchSize: payments.length },
+    retryPolicy,
+  );
   const monitorByHash = new Map(monitors.map((m) => [m.txHash, m]));
 
   const changes = [];
@@ -75,24 +165,33 @@ export async function reconcilePayments({ batchSize = 100 } = {}) {
     const nextStatus = expectedPaymentStatus(payment.status, monitor.status);
     if (!nextStatus) continue;
 
-    await prisma.payment.update({ where: { id: payment.id }, data: { status: nextStatus } });
+    const context = buildReconciliationContext(payment, monitor);
+
+    await runWithRetry(
+      () => prisma.payment.update({ where: { id: payment.id }, data: { status: nextStatus } }),
+      { operation: 'update_payment', ...context },
+      retryPolicy,
+    );
 
     const change = {
-      paymentId: payment.id,
-      txHash: payment.txHash,
+      ...context,
       previousStatus: payment.status,
       newStatus: nextStatus,
-      txStatus: monitor.status,
     };
     changes.push(change);
 
-    await auditService.log({
-      category: AuditCategory.PAYMENT,
-      action: auditActionFor(nextStatus),
-      actor: RECONCILE_ACTOR,
-      resourceId: payment.id,
-      metadata: { ...change, reconciled: true, errorCode: monitor.errorCode ?? null },
-    });
+    await runWithRetry(
+      () =>
+        auditService.log({
+          category: AuditCategory.PAYMENT,
+          action: auditActionFor(nextStatus),
+          actor: RECONCILE_ACTOR,
+          resourceId: payment.id,
+          metadata: { ...change, reconciled: true },
+        }),
+      { operation: 'audit_log', ...context },
+      retryPolicy,
+    );
 
     log.warn({ message: 'payment_reconciled', ...change });
   }
@@ -100,4 +199,9 @@ export async function reconcilePayments({ batchSize = 100 } = {}) {
   return { checked: payments.length, updated: changes.length, changes };
 }
 
-export default { reconcilePayments, expectedPaymentStatus };
+export default {
+  reconcilePayments,
+  expectedPaymentStatus,
+  buildReconciliationContext,
+  RECONCILIATION_RETRY_POLICY,
+};
