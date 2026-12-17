@@ -7,7 +7,7 @@
  */
 
 import { createModuleLogger } from '../config/logger.js';
-import { dbConnectionErrorsTotal } from './metrics.js';
+import { dbConnectionErrorsTotal, dependencyRetryAttemptsTotal, dependencyRetryExhaustedTotal } from './metrics.js';
 import { getBreaker, CircuitOpenError } from './circuitBreaker.js';
 
 const log = createModuleLogger('lib.retryUtils');
@@ -110,6 +110,101 @@ export async function retryDatabaseOperation(operation, config = retryConfig) {
       });
 
       await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+
+  throw lastError;
+}
+
+/**
+ * Classify whether a dependency error is a retryable timeout/transient failure.
+ * Validation and other client errors are never retryable.
+ * @param {Error} error
+ * @returns {boolean}
+ */
+export function isRetryableDependencyTimeout(error) {
+  if (!error) return false;
+  if (error.name === 'ValidationError' || error.code === 'VALIDATION_ERROR') return false;
+  if (error.code === 'ETIMEDOUT' || error.code === 'P1008' || error.code === 'P2028') return true;
+  const message = typeof error.message === 'string' ? error.message.toLowerCase() : '';
+  return message.includes('timeout') || message.includes('timed out');
+}
+
+/**
+ * Run an operation with a bounded timeout budget and retry on retryable timeouts.
+ *
+ * Each attempt is raced against the timeout budget. Retryable dependency timeouts
+ * are retried up to `maxAttempts`; non-retryable errors (e.g. validation errors)
+ * are rethrown immediately. Emits retry-attempt and retry-exhaustion metrics and
+ * attaches the supplied structured context to retry warning logs.
+ *
+ * @param {Function} operation - Async operation to execute
+ * @param {Object} options
+ * @param {number} [options.timeoutMs=5000] - Per-attempt timeout budget in ms
+ * @param {number} [options.maxAttempts=3] - Maximum number of attempts
+ * @param {Function} [options.isRetryable] - Predicate classifying retryable errors
+ * @param {Object} [options.context] - Structured context (asset, fee, tenant, settlement ids)
+ * @returns {Promise} Operation result
+ */
+export async function retryWithTimeout(operation, options = {}) {
+  const {
+    timeoutMs = 5000,
+    maxAttempts = 3,
+    isRetryable = isRetryableDependencyTimeout,
+    context = {},
+  } = options;
+
+  const attempts = Math.max(1, Number(maxAttempts) || 1);
+  const budget = Math.max(1, Number(timeoutMs) || 1);
+  let lastError;
+
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    let timer;
+    try {
+      const result = await Promise.race([
+        Promise.resolve().then(() => operation(attempt)),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            const timeoutError = new Error(`Dependency operation timed out after ${budget}ms`);
+            timeoutError.code = 'ETIMEDOUT';
+            timeoutError.name = 'TimeoutError';
+            reject(timeoutError);
+          }, budget);
+        }),
+      ]);
+      return result;
+    } catch (error) {
+      lastError = error;
+      const retryable = typeof isRetryable === 'function' ? isRetryable(error) : false;
+
+      if (!retryable || attempt === attempts) {
+        if (retryable) {
+          dependencyRetryExhaustedTotal.inc({
+            error_type: error?.code || 'timeout',
+            ...(context.assetId ? { asset_id: String(context.assetId) } : {}),
+            ...(context.tenantId ? { tenant_id: String(context.tenantId) } : {}),
+          });
+        }
+        throw error;
+      }
+
+      dependencyRetryAttemptsTotal.inc({
+        error_type: error?.code || 'timeout',
+        ...(context.assetId ? { asset_id: String(context.assetId) } : {}),
+        ...(context.tenantId ? { tenant_id: String(context.tenantId) } : {}),
+      });
+
+      log.warn({
+        message: 'dependency_retry_attempt',
+        attempt,
+        maxAttempts: attempts,
+        timeoutMs: budget,
+        error: error?.message,
+        errorCode: error?.code,
+        ...context,
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
