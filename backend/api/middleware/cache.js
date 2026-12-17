@@ -43,6 +43,30 @@
  * Each must be a whole number of seconds in [1, MAX_TTL_SECONDS]; invalid
  * values (and invalid middleware options) throw at startup.
  *
+ * ## Retry, timeout and reconciliation contract
+ *
+ * Every cache backend call (`get`, `setWithTags`, `invalidateTags`,
+ * `invalidate`, `invalidatePrefix`) is wrapped in an explicit timeout
+ * (`CACHE_OP_TIMEOUT_MS`, default 250ms) and a bounded retry
+ * (`CACHE_OP_MAX_ATTEMPTS`, default 2 attempts) for transient failures.
+ *
+ * - **Timeout / retry exhaustion on read**: the middleware reconciles by
+ *   serving the last known good entry for the key when one is retained in
+ *   memory (`X-Cache: STALE`), otherwise it bypasses the cache
+ *   (`X-Cache: BYPASS`) and passes through to the handler. A failed read never
+ *   falls back to another tenant's entry.
+ * - **Timeout / retry exhaustion on write**: the response is still sent to the
+ *   client, but the partial entry is NOT written and the failure is propagated
+ *   to the caller via the `onCacheError` hook (and logged). No silent partial
+ *   writes.
+ * - **Timeout / retry exhaustion on invalidation**: the failure is propagated
+ *   to the caller via `onCacheError` (and logged) so the mutation can be
+ *   reconciled; the request itself is not blocked.
+ *
+ * Every log entry and propagated error carries a correlated context object
+ * with the TrustFi identifiers `asset`, `fee`, `tenant` and `settlement`
+ * (resolved from the request) so retries and reconciliation can be traced.
+ *
  * @module middleware/cache
  */
 
@@ -56,13 +80,106 @@ const log = createModuleLogger('middleware.cache');
 /** Returned in place of a cache read when the cache backend is unavailable. */
 const BYPASS = Symbol('cache.bypass');
 
+/** Default per-operation timeout for cache backend calls (ms). */
+export const CACHE_OP_TIMEOUT_MS = 250;
+
+/** Default maximum attempts (initial try + retries) for cache backend calls. */
+export const CACHE_OP_MAX_ATTEMPTS = 2;
+
+/** Bounded in-memory retention of last known good entries for reconciliation. */
+const LAST_GOOD_MAX = 500;
+const lastGood = new Map();
+
+function rememberLastGood(key, body) {
+  if (lastGood.has(key)) lastGood.delete(key);
+  lastGood.set(key, body);
+  if (lastGood.size > LAST_GOOD_MAX) {
+    const oldest = lastGood.keys().next().value;
+    lastGood.delete(oldest);
+  }
+}
+
+function forgetLastGood(key) {
+  lastGood.delete(key);
+}
+
 /**
- * Logs a cache backend failure without keys, values, tenant data or error text
- * (driver errors can echo keys), so log lines stay deterministic.
+ * Builds the correlated TrustFi context attached to cache logs and errors.
+ * Asset, fee, tenant and settlement identifiers are kept together.
  */
-function degraded(operation, fallback) {
+export function buildCacheContext(req) {
+  return {
+    asset: req?.asset?.id ?? req?.assetId ?? req?.params?.assetId ?? null,
+    fee: req?.fee?.id ?? req?.feeId ?? req?.params?.feeId ?? null,
+    tenant: req?.tenant?.id ?? req?.tenantId ?? null,
+    settlement: req?.settlement?.id ?? req?.settlementId ?? req?.params?.settlementId ?? null,
+  };
+}
+
+function cacheOpError(operation, context, cause) {
+  const err = new Error(`Cache backend ${operation} failed after retries`);
+  err.code = 'CACHE_BACKEND_UNAVAILABLE';
+  err.operation = operation;
+  err.context = context;
+  if (cause) err.cause = cause;
+  return err;
+}
+
+/**
+ * Runs a cache backend operation with an explicit timeout and bounded retry.
+ * Resolves with `{ ok: true, value }` or `{ ok: false, error }`; never throws.
+ */
+async function runCacheOp(operation, fn, context, options = {}) {
+  const timeoutMs = options.timeoutMs ?? CACHE_OP_TIMEOUT_MS;
+  const maxAttempts = options.maxAttempts ?? CACHE_OP_MAX_ATTEMPTS;
+  let lastError;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const value = await withTimeout(Promise.resolve().then(fn), timeoutMs, operation);
+      return { ok: true, value };
+    } catch (error) {
+      lastError = error;
+      log.warn({
+        message: 'cache_backend_attempt_failed',
+        operation,
+        attempt,
+        maxAttempts,
+        timeout: error?.code === 'CACHE_OP_TIMEOUT',
+        context,
+      });
+    }
+  }
+  const error = cacheOpError(operation, context, lastError);
+  log.error({
+    message: 'cache_backend_unavailable',
+    operation,
+    attempts: maxAttempts,
+    context,
+  });
+  return { ok: false, error };
+}
+
+function withTimeout(promise, timeoutMs, operation) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`Cache backend ${operation} timed out`);
+      err.code = 'CACHE_OP_TIMEOUT';
+      reject(err);
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Logs a cache backend failure without keys, values or error text (driver
+ * errors can echo keys), so log lines stay deterministic. Carries the
+ * correlated TrustFi context.
+ */
+function degraded(operation, fallback, context = {}) {
   return () => {
-    log.warn({ message: 'cache_backend_unavailable', operation });
+    log.warn({ message: 'cache_backend_unavailable', operation, context });
     return fallback;
   };
 }
@@ -181,6 +298,9 @@ const inflightMisses = createSingleFlight();
  * @property {string[]|(req)=>string[]}        [tags]   — invalidation tags
  * @property {(req)=>string}                   [keyFn]  — custom key builder
  * @property {(req,res)=>boolean}              [skip]   — return true to bypass cache
+ * @property {(err, req)=>void}                [onCacheError] — reconciliation hook for backend failures
+ * @property {number}                          [timeoutMs] — per-operation backend timeout (ms)
+ * @property {number}                          [maxAttempts] — bounded retry attempts
  */
 
 /**
@@ -191,7 +311,15 @@ const inflightMisses = createSingleFlight();
  * @returns {import('express').RequestHandler}
  */
 export function cacheResponse(options = {}) {
-  const { ttl = TTL.DEFAULT, tags = [], keyFn = buildCacheKey, skip } = options;
+  const {
+    ttl = TTL.DEFAULT,
+    tags = [],
+    keyFn = buildCacheKey,
+    skip,
+    onCacheError,
+    timeoutMs = CACHE_OP_TIMEOUT_MS,
+    maxAttempts = CACHE_OP_MAX_ATTEMPTS,
+  } = options;
   if (!isValidTtl(ttl)) {
     throw configError(
       `cacheResponse option "ttl" must be a whole number of seconds between 1 and ${MAX_TTL_SECONDS}`,
@@ -202,6 +330,15 @@ export function cacheResponse(options = {}) {
   if (skip !== undefined && typeof skip !== 'function') {
     throw configError('cacheResponse option "skip" must be a function');
   }
+  if (onCacheError !== undefined && typeof onCacheError !== 'function') {
+    throw configError('cacheResponse option "onCacheError" must be a function');
+  }
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1) {
+    throw configError('cacheResponse option "timeoutMs" must be a positive integer');
+  }
+  if (!Number.isInteger(maxAttempts) || maxAttempts < 1) {
+    throw configError('cacheResponse option "maxAttempts" must be a positive integer');
+  }
 
   return async (req, res, next) => {
     // Only cache GET / HEAD requests
@@ -211,18 +348,30 @@ export function cacheResponse(options = {}) {
     if (skip && skip(req, res)) return next();
 
     const key = keyFn(req);
+    const context = buildCacheContext(req);
 
     // ── Cache hit ─────────────────────────────────────────────────────────────
-    const cached = await gracefullyDegrade(() => cache.get(key), degraded('get', BYPASS));
+    const read = await runCacheOp('get', () => cache.get(key), context, { timeoutMs, maxAttempts });
 
-    // ── Backend unavailable: pass straight through to the handler ─────────────
+    // ── Backend unavailable: reconcile by serving the last known good entry ───
+    // when one is retained, otherwise pass straight through to the handler.
     // Nothing is served from or written to the cache, so a failed read can
     // never fall back to another tenant's entry.
-    if (cached === BYPASS) {
+    if (!read.ok) {
+      if (onCacheError) onCacheError(read.error, req);
+      if (lastGood.has(key)) {
+        res.setHeader('X-Cache', 'STALE');
+        res.setHeader('X-Cache-Key', key);
+        return res.json(lastGood.get(key));
+      }
       res.setHeader('X-Cache', 'BYPASS');
       return next();
     }
-    if (cached !== null) return sendHit(res, key, cached);
+    const cached = read.value;
+    if (cached !== null) {
+      rememberLastGood(key, cached);
+      return sendHit(res, key, cached);
+    }
 
     // ── Concurrent miss for the same tenant-scoped key ────────────────────────
     // Another request is already producing this entry: reuse its result rather
@@ -259,10 +408,18 @@ export function cacheResponse(options = {}) {
           const resolvedTags = (typeof tags === 'function' ? tags(req) : tags).map((t) =>
             tenantTag(t, req),
           );
-          await gracefullyDegrade(
+          const write = await runCacheOp(
+            'set',
             () => cache.setWithTags(key, body, ttl, resolvedTags),
-            degraded('set'),
+            context,
+            { timeoutMs, maxAttempts },
           );
+          if (write.ok) {
+            rememberLastGood(key, body);
+          } else {
+            // Do not retain or write partial data; propagate the failure.
+            if (onCacheError) onCacheError(write.error, req);
+          }
         }
         settle(ok ? body : undefined);
       }
@@ -287,6 +444,9 @@ function sendHit(res, key, body) {
  * @property {string[]|(req)=>string[]}  [keys]     — exact keys to invalidate
  * @property {string[]|(req)=>string[]}  [prefixes] — prefix patterns to invalidate
  * @property {'before'|'after'}          [when]     — 'before' (default) or 'after' the handler
+ * @property {(err, req)=>void}          [onCacheError] — reconciliation hook for backend failures
+ * @property {number}                    [timeoutMs] — per-operation backend timeout (ms)
+ * @property {number}                    [maxAttempts] — bounded retry attempts
  */
 
 /**
@@ -296,15 +456,32 @@ function sendHit(res, key, body) {
  * @returns {import('express').RequestHandler}
  */
 export function invalidateOn(options = {}) {
-  const { tags = [], keys = [], prefixes = [], when = 'after' } = options;
+  const {
+    tags = [],
+    keys = [],
+    prefixes = [],
+    when = 'after',
+    onCacheError,
+    timeoutMs = CACHE_OP_TIMEOUT_MS,
+    maxAttempts = CACHE_OP_MAX_ATTEMPTS,
+  } = options;
   if (when !== 'before' && when !== 'after') {
     throw configError('invalidateOn option "when" must be "before" or "after"');
   }
   assertListOption('invalidateOn', 'tags', tags);
   assertListOption('invalidateOn', 'keys', keys);
   assertListOption('invalidateOn', 'prefixes', prefixes);
+  if (onCacheError !== undefined && typeof onCacheError !== 'function') {
+    throw configError('invalidateOn option "onCacheError" must be a function');
+  }
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1) {
+    throw configError('invalidateOn option "timeoutMs" must be a positive integer');
+  }
+  if (!Number.isInteger(maxAttempts) || maxAttempts < 1) {
+    throw configError('invalidateOn option "maxAttempts" must be a positive integer');
+  }
 
-  const doInvalidate = async (req) => {
+  const doInvalidate = async (req, context) => {
     // Deduplicate so a repeated tag/key/prefix is only invalidated once per request.
     const resolvedTags = unique((typeof tags === 'function' ? tags(req) : tags).map((t) =>
       tenantTag(t, req),
@@ -312,16 +489,33 @@ export function invalidateOn(options = {}) {
     const resolvedKeys = unique(typeof keys === 'function' ? keys(req) : keys);
     const resolvedPrefixes = unique(typeof prefixes === 'function' ? prefixes(req) : prefixes);
 
-    await Promise.all([
-      resolvedTags.length ? cache.invalidateTags(resolvedTags) : Promise.resolve(),
-      ...resolvedKeys.map((k) => cache.invalidate(k)),
-      ...resolvedPrefixes.map((p) => cache.invalidatePrefix(p)),
-    ]);
+    const ops = [];
+    if (resolvedTags.length) {
+      ops.push(runCacheOp('invalidateTags', () => cache.invalidateTags(resolvedTags), context, { timeoutMs, maxAttempts }));
+    }
+    for (const k of resolvedKeys) {
+      ops.push(runCacheOp('invalidate', () => cache.invalidate(k), context, { timeoutMs, maxAttempts }));
+    }
+    for (const p of resolvedPrefixes) {
+      ops.push(runCacheOp('invalidatePrefix', () => cache.invalidatePrefix(p), context, { timeoutMs, maxAttempts }));
+    }
+
+    const results = await Promise.all(ops);
+    const failed = results.find((r) => !r.ok);
+    if (failed) {
+      // Propagate the dependency failure so the mutation can be reconciled.
+      if (onCacheError) onCacheError(failed.error, req);
+      return failed.error;
+    }
+    // Successful invalidation drops any retained last known good entries.
+    for (const k of resolvedKeys) forgetLastGood(k);
+    return null;
   };
 
   if (when === 'before') {
     return async (req, _res, next) => {
-      await gracefullyDegrade(() => doInvalidate(req), degraded('invalidate'));
+      const context = buildCacheContext(req);
+      await doInvalidate(req, context);
       next();
     };
   }
@@ -332,7 +526,8 @@ export function invalidateOn(options = {}) {
     res.on('finish', () => {
       if (!invalidated && res.statusCode >= 200 && res.statusCode < 300) {
         invalidated = true;
-        gracefullyDegrade(() => doInvalidate(req), degraded('invalidate'));
+        const context = buildCacheContext(req);
+        doInvalidate(req, context);
       }
     });
     next();

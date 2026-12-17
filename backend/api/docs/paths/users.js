@@ -34,7 +34,11 @@
  *                 disputesWon: 1
  *               recentEscrows: []
  *       400:
- *         description: Invalid Stellar address
+ *         description: >-
+ *           Invalid Stellar address. Returned using the standard error envelope
+ *           (`#/components/schemas/Error`); the envelope's `context` carries the
+ *           asset, fee, tenant, and settlement identifiers together so operator
+ *           recovery can correlate the failure.
  *         content:
  *           application/json:
  *             schema:
@@ -77,7 +81,10 @@
  *             schema:
  *               $ref: '#/components/schemas/PaginatedResponse'
  *       400:
- *         description: Invalid Stellar address
+ *         description: >-
+ *           Invalid Stellar address. Uses the standard error envelope
+ *           (`#/components/schemas/Error`) with asset, fee, tenant, and
+ *           settlement identifiers reported together in `context`.
  *         content:
  *           application/json:
  *             schema:
@@ -118,7 +125,10 @@
  *                   description: Average hours from milestone submission to approval
  *                   example: 24.5
  *       400:
- *         description: Invalid Stellar address
+ *         description: >-
+ *           Invalid Stellar address. Uses the standard error envelope
+ *           (`#/components/schemas/Error`) with asset, fee, tenant, and
+ *           settlement identifiers reported together in `context`.
  *         content:
  *           application/json:
  *             schema:
@@ -168,7 +178,14 @@
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
  *       500:
- *         $ref: '#/components/responses/InternalError'
+ *         description: >-
+ *           Internal error. Returned using the standard error envelope
+ *           (`#/components/schemas/Error`); `context` includes the asset, fee,
+ *           tenant, and settlement identifiers together for operator recovery.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *
  * /api/users/{address}/export/file:
  *   get:
@@ -188,12 +205,29 @@
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
  *       500:
- *         $ref: '#/components/responses/InternalError'
+ *         description: >-
+ *           Internal error. Returned using the standard error envelope
+ *           (`#/components/schemas/Error`); `context` includes the asset, fee,
+ *           tenant, and settlement identifiers together for operator recovery.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *
  * /api/users/{address}/import:
  *   post:
  *     tags: [Users]
  *     summary: Import user data from a previously exported JSON payload
+ *     description: >-
+ *       Operator recovery path. An import that is in flight is idempotent per
+ *       (tenant, settlement, asset, fee) tuple: retries with the same payload
+ *       are safe and resume from the last committed checkpoint. Requests time
+ *       out after the configured recovery timeout and leave the operation in a
+ *       reconcilable state; a reconciliation pass compares the persisted
+ *       checkpoint against the settlement ledger and completes or rolls back
+ *       the import without silent data loss. Failures return the standard
+ *       error envelope (`#/components/schemas/Error`) with asset, fee, tenant,
+ *       and settlement identifiers reported together in `context`.
  *     security:
  *       - BearerAuth: []
  *     parameters:
@@ -226,7 +260,11 @@
  *                 results:
  *                   type: object
  *       400:
- *         description: Invalid import payload
+ *         description: >-
+ *           Invalid import payload. Returned using the standard error envelope
+ *           (`#/components/schemas/Error`); `context` carries the asset, fee,
+ *           tenant, and settlement identifiers together so the operator can
+ *           retry or reconcile the in-flight operation.
  *         content:
  *           application/json:
  *             schema:
@@ -234,5 +272,13 @@
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
  *       500:
- *         $ref: '#/components/responses/InternalError'
+ *         description: >-
+ *           Internal error. Returned using the standard error envelope
+ *           (`#/components/schemas/Error`); `context` carries the asset, fee,
+ *           tenant, and settlement identifiers together. The operation is left
+ *           reconcilable and may be retried safely.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  */
