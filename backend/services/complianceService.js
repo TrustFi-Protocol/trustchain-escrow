@@ -38,8 +38,180 @@ const scheduleState = {
 
 const MAX_AUDIT_ROWS = 250;
 
+const DEPENDENCY_TIMEOUT_MS = Number.parseInt(
+  process.env.COMPLIANCE_DEPENDENCY_TIMEOUT_MS ?? '10000',
+  10,
+);
+const DEPENDENCY_MAX_ATTEMPTS = 3;
+const DEPENDENCY_RETRY_BASE_DELAY_MS = 100;
+
+const inFlightOperations = new Map();
+
 function now() {
   return new Date();
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableError(error) {
+  if (!error) return false;
+  const code = error.code ?? error.name ?? '';
+  if (['P1001', 'P1002', 'P1008', 'P1017', 'ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED'].includes(code)) {
+    return true;
+  }
+  const message = String(error.message ?? '');
+  return /timeout|timed out|temporar|unavailable|connection/i.test(message);
+}
+
+/**
+ * Run a dependency-bound operation with a bounded timeout and retries.
+ * On final failure the error is annotated with the operation context and the
+ * in-flight operation is recorded for later reconciliation.
+ */
+async function retryWithTimeout(operation, fn, context = {}, options = {}) {
+  const timeoutMs = options.timeoutMs ?? DEPENDENCY_TIMEOUT_MS;
+  const maxAttempts = options.maxAttempts ?? DEPENDENCY_MAX_ATTEMPTS;
+  let lastError;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    let timer;
+    try {
+      const result = await Promise.race([
+        Promise.resolve().then(fn),
+        new Promise((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`Dependency timeout after ${timeoutMs}ms during ${operation}`)),
+            timeoutMs,
+          );
+        }),
+      ]);
+      clearTimeout(timer);
+      return result;
+    } catch (error) {
+      clearTimeout(timer);
+      lastError = error;
+      if (attempt < maxAttempts && isRetryableError(error)) {
+        await sleep(DEPENDENCY_RETRY_BASE_DELAY_MS * attempt);
+        continue;
+      }
+      break;
+    }
+  }
+
+  const wrapped = lastError instanceof Error ? lastError : new Error(String(lastError));
+  wrapped.context = { ...context, operation };
+  recordInFlightOperation(operation, context, wrapped);
+  throw wrapped;
+}
+
+function normaliseIdentifier(value) {
+  if (value === undefined || value === null) return null;
+  const text = String(value).trim();
+  return text === '' ? null : text;
+}
+
+/**
+ * Extract and normalise the TrustFi identifiers (asset, fee, tenant,
+ * settlement) from request filters/params into a single context object.
+ */
+function buildOperationContext(source = {}) {
+  const params = source.params ?? {};
+  const filters = source.filters ?? source;
+  const pick = (key) => normaliseIdentifier(filters[key] ?? params[key] ?? source[key]);
+  return {
+    asset: pick('asset') ?? pick('assetId') ?? pick('tokenAddress'),
+    fee: pick('fee') ?? pick('feeId') ?? pick('feeBps'),
+    tenant: pick('tenant') ?? pick('tenantId'),
+    settlement: pick('settlement') ?? pick('settlementId') ?? pick('escrowId'),
+  };
+}
+
+function buildIdempotencyKey(operation, context = {}) {
+  return [
+    operation,
+    context.asset ?? 'na',
+    context.fee ?? 'na',
+    context.tenant ?? 'na',
+    context.settlement ?? 'na',
+  ].join(':');
+}
+
+function recordInFlightOperation(operation, context = {}, error = null) {
+  const key = buildIdempotencyKey(operation, context);
+  const existing = inFlightOperations.get(key);
+  inFlightOperations.set(key, {
+    key,
+    operation,
+    context: { ...context },
+    attempts: (existing?.attempts ?? 0) + 1,
+    status: 'pending_reconciliation',
+    error: error ? error.message : null,
+    recordedAt: existing?.recordedAt ?? now().toISOString(),
+    updatedAt: now().toISOString(),
+  });
+  return inFlightOperations.get(key);
+}
+
+function clearInFlightOperation(operation, context = {}) {
+  inFlightOperations.delete(buildIdempotencyKey(operation, context));
+}
+
+function listInFlightOperations() {
+  return [...inFlightOperations.values()].map((entry) => ({ ...entry }));
+}
+
+/**
+ * Idempotently re-check in-flight operations that failed or timed out.
+ * Read-only operations are re-run; export jobs are marked failed when they
+ * cannot be reconciled so no data is silently lost.
+ */
+async function reconcileInFlightOperations() {
+  const results = [];
+  for (const entry of [...inFlightOperations.values()]) {
+    const { key, operation, context } = entry;
+    try {
+      if (operation === 'generateReport' || operation === 'estimateResultSize') {
+        const report = await retryWithTimeout(
+          operation,
+          () =>
+            operation === 'generateReport'
+              ? generateReport(context.type, context.filters, context.actor)
+              : estimateResultSize(context.type, context.filters),
+          context,
+        );
+        clearInFlightOperation(operation, context);
+        results.push({ key, status: 'reconciled', result: report });
+      } else if (operation === 'exportReport') {
+        const result = await retryWithTimeout(
+          operation,
+          () => exportReport(context.type, context.format, context.filters, context.actor),
+          context,
+        );
+        clearInFlightOperation(operation, context);
+        results.push({ key, status: 'reconciled', result });
+      } else if (operation === 'startExportJob' && context.jobId) {
+        const job = exportJobs.get(context.jobId);
+        if (job && job.status !== EXPORT_JOB_STATUS.COMPLETE) {
+          updateExportJob(job, {
+            status: EXPORT_JOB_STATUS.FAILED,
+            error: entry.error ?? 'Dependency failure during export job',
+          });
+        }
+        clearInFlightOperation(operation, context);
+        results.push({ key, status: 'reconciled', jobId: context.jobId });
+      } else {
+        clearInFlightOperation(operation, context);
+        results.push({ key, status: 'cleared' });
+      }
+    } catch (error) {
+      entry.updatedAt = now().toISOString();
+      entry.error = error.message;
+      results.push({ key, status: 'failed', error: error.message });
+    }
+  }
+  return results;
 }
 
 function toIso(value) {
@@ -182,6 +354,11 @@ function validateFilters(type, filters = {}) {
 async function estimateResultSize(type, filters = {}) {
   validateFilters(type, filters);
 
+  const context = { ...buildOperationContext({ filters }), type };
+  return retryWithTimeout('estimateResultSize', () => estimateResultSizeInternal(type, filters), context);
+}
+
+async function estimateResultSizeInternal(type, filters = {}) {
   const createdAt = normaliseDateRange(filters);
 
   if (type === REPORT_TYPES.TRANSACTIONS) {
@@ -591,6 +768,11 @@ async function buildActivityReport(filters = {}) {
 async function generateReport(type, filters = {}, actor = 'system') {
   ensureValidReportType(type);
 
+  const context = { ...buildOperationContext({ filters }), type, actor };
+  return retryWithTimeout('generateReport', () => generateReportInternal(type, filters, actor), context);
+}
+
+async function generateReportInternal(type, filters = {}, actor = 'system') {
   let report;
   if (type === REPORT_TYPES.TRANSACTIONS) report = await buildTransactionReport(filters);
   if (type === REPORT_TYPES.USERS) report = await buildUserReport(filters);
@@ -704,6 +886,16 @@ function createSimplePdf(title, lines) {
 
 async function exportReport(type, format = EXPORT_FORMATS.JSON, filters = {}, actor = 'system') {
   ensureValidExportFormat(format);
+
+  const context = { ...buildOperationContext({ filters }), type, format, actor };
+  return retryWithTimeout(
+    'exportReport',
+    () => exportReportInternal(type, format, filters, actor),
+    context,
+  );
+}
+
+async function exportReportInternal(type, format = EXPORT_FORMATS.JSON, filters = {}, actor = 'system') {
   const report = await generateReport(type, filters, actor);
 
   await auditService.log({
@@ -741,6 +933,20 @@ async function exportReport(type, format = EXPORT_FORMATS.JSON, filters = {}, ac
 }
 
 async function runScheduledReport(schedule, trigger = 'system') {
+  const context = {
+    ...buildOperationContext({ filters: schedule.filters }),
+    type: schedule.type,
+    format: schedule.format,
+    scheduleId: schedule.id,
+  };
+  return retryWithTimeout(
+    'runScheduledReport',
+    () => runScheduledReportInternal(schedule, trigger),
+    context,
+  );
+}
+
+async function runScheduledReportInternal(schedule, trigger = 'system') {
   const report = await generateReport(schedule.type, schedule.filters, trigger);
   const exportResult = await exportReport(
     schedule.type,
@@ -879,6 +1085,11 @@ async function runExportJob(job) {
     updateExportJob(job, { status: EXPORT_JOB_STATUS.COMPLETE, progress: 100, result });
   } catch (error) {
     updateExportJob(job, { status: EXPORT_JOB_STATUS.FAILED, error: error.message });
+    recordInFlightOperation(
+      'startExportJob',
+      { ...buildOperationContext({ filters: job.filters }), jobId: job.id },
+      error,
+    );
   }
 }
 
@@ -906,6 +1117,10 @@ function startExportJob(type, format = EXPORT_FORMATS.JSON, filters = {}, actor 
   return toExportJobView(job);
 }
 
+function getInFlightOperations() {
+  return listInFlightOperations();
+}
+
 function getExportJob(jobId) {
   const job = exportJobs.get(jobId);
   return job ? toExportJobView(job) : null;
@@ -922,6 +1137,7 @@ function __resetForTests() {
   scheduleState.definitions = [];
   scheduleState.history = [];
   scheduleState.nextId = 1;
+  inFlightOperations.clear();
 }
 
 export {
@@ -930,6 +1146,8 @@ export {
   REPORT_TYPES,
   SCHEDULE_FREQUENCIES,
   __resetForTests,
+  buildOperationContext,
+  buildIdempotencyKey,
   createSchedule,
   disableSchedule,
   estimateResultSize,
@@ -937,8 +1155,11 @@ export {
   generateReport,
   getExportJob,
   getExportJobResult,
+  getInFlightOperations,
   listSchedules,
   processDueSchedules,
+  reconcileInFlightOperations,
+  retryWithTimeout,
   runScheduledReport,
   startExportJob,
   startScheduler,
@@ -957,6 +1178,9 @@ export default {
   startExportJob,
   getExportJob,
   getExportJobResult,
+  getInFlightOperations,
+  reconcileInFlightOperations,
+  buildOperationContext,
   createSchedule,
   listSchedules,
   getSchedule,

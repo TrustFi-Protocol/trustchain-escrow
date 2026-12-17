@@ -218,6 +218,46 @@ export const chaosInjectedTotal = new client.Counter({
   registers: [register],
 });
 
+// ── Compliance Dependency Metrics ─────────────────────────────────────────────
+
+const COMPLIANCE_LABEL_MAX_LENGTH = 64;
+
+/**
+ * Normalise a compliance context identifier for use as a Prometheus label value.
+ * Missing/empty values collapse to 'unknown' and long values are truncated so
+ * label cardinality stays bounded.
+ */
+export function normalizeComplianceLabel(value) {
+  if (value === undefined || value === null) return 'unknown';
+  const str = String(value).trim();
+  if (!str) return 'unknown';
+  return str.length > COMPLIANCE_LABEL_MAX_LENGTH
+    ? str.slice(0, COMPLIANCE_LABEL_MAX_LENGTH)
+    : str;
+}
+
+export const complianceDependencyEventsTotal = new client.Counter({
+  name: 'compliance_dependency_events_total',
+  help: 'Total compliance dependency operations by outcome (success|timeout|failure|reconciliation)',
+  labelNames: ['operation', 'outcome', 'asset', 'fee', 'tenant', 'settlement'],
+  registers: [register],
+});
+
+export const complianceDependencyDuration = new client.Histogram({
+  name: 'compliance_dependency_duration_ms',
+  help: 'Duration of compliance dependency operations in milliseconds',
+  labelNames: ['operation', 'outcome'],
+  buckets: [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000],
+  registers: [register],
+});
+
+export const complianceInflightOperations = new client.Gauge({
+  name: 'compliance_inflight_operations',
+  help: 'Number of compliance dependency operations by state (inflight|reconciled|abandoned)',
+  labelNames: ['operation', 'state'],
+  registers: [register],
+});
+
 // ── Error Metrics ─────────────────────────────────────────────────────────────
 
 export const errorsTotal = new client.Counter({
