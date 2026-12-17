@@ -66,6 +66,28 @@ export function hasPermission(roles, action) {
   return Array.isArray(roles) && roles.some((r) => roleCanPerform(r, action));
 }
 
+// ── Idempotency / settlement context ──────────────────────────────────────────
+
+const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
+
+/**
+ * Collects tenant, asset, fee and settlement identifiers so every RBAC log line
+ * and error can be correlated with the in-flight settlement it guarded.
+ * Retries carrying the same Idempotency-Key are re-evaluated deterministically
+ * (RBAC has no side effects), so a retried settlement notification gets the same
+ * decision and the key lets downstream handlers reconcile duplicates.
+ */
+export function settlementContext(req) {
+  const src = { ...(req.query || {}), ...(req.body || {}) };
+  return {
+    tenantId: req.tenant?.id,
+    assetCode: src.assetCode ?? src.asset,
+    feeId: src.feeId,
+    settlementId: src.settlementId,
+    idempotencyKey: req.headers?.['idempotency-key'],
+  };
+}
+
 // ── Middleware factory ────────────────────────────────────────────────────────
 
 /**
@@ -81,10 +103,17 @@ export function checkPermission(requiredRole, action) {
   return (req, res, next) => {
     const user = req.user;
     const roles = user?.roles ?? (user?.role ? [user.role] : []);
+    const ctx = settlementContext(req);
+
+    if (ctx.idempotencyKey !== undefined &&
+        (typeof ctx.idempotencyKey !== 'string' || !IDEMPOTENCY_KEY_PATTERN.test(ctx.idempotencyKey))) {
+      log.warn({ message: 'rbac_idempotency_key_invalid', action, path: req.path, ...ctx });
+      return res.status(400).json({ error: 'Invalid Idempotency-Key header.', code: 'INVALID_IDEMPOTENCY_KEY' });
+    }
 
     if (!user || roles.length === 0) {
-      log.warn({ message: 'rbac_no_roles', action, requiredRole, path: req.path });
-      return res.status(403).json({ error: 'Forbidden: no roles assigned.' });
+      log.warn({ message: 'rbac_no_roles', action, requiredRole, path: req.path, ...ctx });
+      return res.status(403).json({ error: 'Forbidden: no roles assigned.', code: 'FORBIDDEN' });
     }
 
     // Check that the user holds the required role (or Admin)
@@ -97,8 +126,9 @@ export function checkPermission(requiredRole, action) {
         userRoles: roles,
         address: user.address,
         path: req.path,
+        ...ctx,
       });
-      return res.status(403).json({ error: `Forbidden: requires ${requiredRole} role.` });
+      return res.status(403).json({ error: `Forbidden: requires ${requiredRole} role.`, code: 'FORBIDDEN' });
     }
 
     // Check that the role permits the specific action
@@ -110,10 +140,12 @@ export function checkPermission(requiredRole, action) {
         userRoles: roles,
         address: user.address,
         path: req.path,
+        ...ctx,
       });
-      return res.status(403).json({ error: `Forbidden: action '${action}' not permitted.` });
+      return res.status(403).json({ error: `Forbidden: action '${action}' not permitted.`, code: 'FORBIDDEN' });
     }
 
+    if (ctx.idempotencyKey) res.setHeader?.('Idempotency-Key', ctx.idempotencyKey);
     return next();
   };
 }

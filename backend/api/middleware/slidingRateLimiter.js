@@ -82,9 +82,7 @@ export function createRedisSlidingWindowRateLimiter({
           res.set('Retry-After', String(Math.ceil(burstWindowMs / 1000)));
           res.set('X-RateLimit-Limit', String(max));
           res.set('X-RateLimit-Remaining', '0');
-          return res
-            .status(429)
-            .json({ error: message, code: 'RATE_LIMIT_EXCEEDED', reason: 'burst' });
+          return res.status(429).json({ error: message, code: 'RATE_LIMIT_EXCEEDED', reason: 'burst' });
         }
         await record(redisClient, `${key}:burst`, burstWindowMs, now);
       }
@@ -106,8 +104,17 @@ export function createRedisSlidingWindowRateLimiter({
       await record(redisClient, key, windowMs, now);
       return next();
     } catch (err) {
-      // On Redis errors, fail open: log and continue to avoid blocking traffic
-      console.error('[rateLimiter] Redis error, failing open:', err?.message || err);
+      // On Redis errors, fail open so operator recovery is never blocked; keep
+      // tenant/asset/settlement context so the dependency failure can be reconciled.
+      console.error('[rateLimiter] Redis error, failing open:', {
+        code: 'RATE_LIMITER_UNAVAILABLE',
+        error: err?.message || String(err),
+        tenantId: req.tenant?.id,
+        assetCode: req.body?.assetCode,
+        feeId: req.body?.feeId,
+        settlementId: req.body?.settlementId,
+        path: req.path,
+      });
       return next();
     }
   };

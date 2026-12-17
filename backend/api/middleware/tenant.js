@@ -1,5 +1,27 @@
 import prisma from '../../lib/prisma.js';
 import { DEFAULT_TENANT_SLUG, runWithTenantContext } from '../../lib/tenantContext.js';
+import { createModuleLogger } from '../../config/logger.js';
+
+const log = createModuleLogger('tenant');
+
+// Upper bounds on caller-supplied selectors so oversized or malformed input is
+// rejected before it reaches the database.
+export const MAX_TENANT_SELECTOR_LENGTH = 128;
+const TENANT_SELECTOR_PATTERN = /^[A-Za-z0-9._-]+$/;
+
+export function validateTenantSelectors(req) {
+  for (const header of ['x-tenant-id', 'x-tenant-slug']) {
+    const value = req.headers[header];
+    if (value === undefined) continue;
+    if (typeof value !== 'string') return `${header} must be a single value`;
+    const trimmed = value.trim();
+    if (trimmed.length > MAX_TENANT_SELECTOR_LENGTH) {
+      return `${header} exceeds ${MAX_TENANT_SELECTOR_LENGTH} characters`;
+    }
+    if (trimmed && !TENANT_SELECTOR_PATTERN.test(trimmed)) return `${header} is malformed`;
+  }
+  return null;
+}
 
 
 // A precedence list must include each supported selector once. If more than one
@@ -66,19 +88,24 @@ async function findTenant(req) {
 }
 
 export default async function tenantMiddleware(req, res, next) {
+  const invalid = validateTenantSelectors(req);
+  if (invalid) {
+    log.warn({ message: 'tenant_selector_invalid', reason: invalid, path: req.path });
+    return res.status(400).json({ error: invalid, code: 'TENANT_SELECTOR_INVALID' });
+  }
   try {
     const tenant = await findTenant(req);
 
     if (tenant === undefined) {
-      return res.status(400).json({ error: 'Tenant identifier required' });
+      return res.status(400).json({ error: 'Tenant identifier required', code: 'TENANT_REQUIRED' });
     }
 
     if (!tenant) {
-      return res.status(404).json({ error: 'Tenant not found' });
+      return res.status(404).json({ error: 'Tenant not found', code: 'TENANT_NOT_FOUND' });
     }
 
     if (tenant.status !== 'active') {
-      return res.status(403).json({ error: 'Tenant is not active' });
+      return res.status(403).json({ error: 'Tenant is not active', code: 'TENANT_INACTIVE' });
     }
 
     req.tenant = tenant;
@@ -87,6 +114,14 @@ export default async function tenantMiddleware(req, res, next) {
 
     return runWithTenantContext(tenant, () => next());
   } catch (err) {
+    // Failure telemetry: keep tenant selectors with the error so the lookup can be reconciled.
+    log.error({
+      message: 'tenant_resolution_failed',
+      tenantId: req.headers['x-tenant-id'],
+      tenantSlug: req.headers['x-tenant-slug'],
+      path: req.path,
+      error: err?.message,
+    });
     return next(err);
   }
 }
