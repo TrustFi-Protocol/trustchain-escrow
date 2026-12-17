@@ -29,14 +29,52 @@ export function assignRequestContext(req, res, next) {
 }
 
 /**
+ * Settlement context shared by request logs so asset, fee, tenant and
+ * settlement identifiers always travel together.
+ */
+function settlementContext(req) {
+  const src = { ...(req.query || {}), ...(req.body && typeof req.body === 'object' ? req.body : {}) };
+  return {
+    tenantSlug: req.tenant?.slug ?? undefined,
+    assetCode: src.assetCode ?? src.asset ?? undefined,
+    feeBps: src.feeBps ?? undefined,
+    settlementId: src.settlementId ?? req.params?.settlementId ?? undefined,
+  };
+}
+
+/**
  * One structured JSON line per HTTP request when the response finishes.
+ *
+ * Retry / timeout / reconciliation (in-flight operations):
+ *  - Clients retry idempotently with the same X-Request-Id; logs share it so
+ *    retries reconcile to a single settlement.
+ *  - A connection closed before `finish` (client timeout/abort) is logged as
+ *    `http_request_aborted` so in-flight settlements are never silently lost
+ *    and can be reconciled.
+ *  - Logs carry no cached state; nothing here needs cache invalidation.
  * Includes tenant slug when available so multi-tenant log queries can filter
  * by tenant without joining on request path.
  */
 export function httpRequestLogger(req, res, next) {
   const start = process.hrtime.bigint();
+  let finished = false;
+
+  res.on('close', () => {
+    if (finished) return;
+    getLogger().warn({
+      message: 'http_request_aborted',
+      type: 'http_request_aborted',
+      requestId: req.id,
+      correlationId: req.correlationId,
+      ...settlementContext(req),
+      method: req.method,
+      path: req.originalUrl?.split('?')[0] || req.path,
+      durationMs: Number(process.hrtime.bigint() - start) / 1e6,
+    });
+  });
 
   res.on('finish', () => {
+    finished = true;
     const durationNs = process.hrtime.bigint() - start;
     const durationMs = Number(durationNs) / 1e6;
 
@@ -47,7 +85,7 @@ export function httpRequestLogger(req, res, next) {
       type: 'http_request',
       requestId: req.id,
       correlationId: req.correlationId,
-      tenantSlug: req.tenant?.slug ?? undefined,
+      ...settlementContext(req),
       method: req.method,
       path: pathOnly,
       statusCode: res.statusCode,

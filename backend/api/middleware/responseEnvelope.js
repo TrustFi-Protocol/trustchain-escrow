@@ -12,6 +12,14 @@
  * so existing callers don't need to change at once — they simply gain the
  * `meta` field.
  *
+ * Cache invalidation rules (multi-asset / settlement flows):
+ *  - Error envelopes are sent with `Cache-Control: no-store` so a failed or
+ *    timed-out settlement is never served from cache on retry.
+ *  - Error envelopes include `requestId` so retries and dependency failures
+ *    can be reconciled against request logs (asset/fee/tenant context lives
+ *    there under the same id).
+ *  - Success envelopes are not modified; route-level cache headers apply.
+ *
  * Usage (mount before route handlers):
  *   router.use(responseEnvelope);
  */
@@ -55,8 +63,10 @@ export function responseEnvelope(req, res, next) {
           code: raw?.code ?? (statusCode >= 500 ? 'INTERNAL_ERROR' : 'REQUEST_ERROR'),
           message: raw?.message ?? (typeof raw === 'string' ? raw : 'An error occurred'),
           ...(raw && typeof raw === 'object' && !('code' in raw) ? {} : {}),
+          requestId: req.id ?? req.headers['x-request-id'] ?? null,
         },
       };
+      res.set('Cache-Control', 'no-store');
       // Forward any extra fields from the original error object.
       if (raw && typeof raw === 'object') {
         const { code: _c, message: _m, ...rest } = raw;

@@ -18,6 +18,23 @@ import {
   getBurstLimitForTier,
   DEFAULT_TIER,
 } from '../../config/rateLimits.js';
+import { getLogger } from '../../config/logger.js';
+
+/** Failure telemetry: keeps tenant/asset/fee/settlement ids together. */
+function logRateLimit(req, key, reason) {
+  const b = req.body && typeof req.body === 'object' ? req.body : {};
+  getLogger().warn({
+    message: 'rate_limit_rejected',
+    type: 'rate_limit_rejected',
+    requestId: req.id,
+    key,
+    reason,
+    tenantSlug: req.tenant?.slug ?? undefined,
+    assetCode: b.assetCode ?? b.asset ?? undefined,
+    feeBps: b.feeBps ?? undefined,
+    settlementId: b.settlementId ?? undefined,
+  });
+}
 
 // ── Sliding window store ──────────────────────────────────────────────────────
 
@@ -190,6 +207,10 @@ export function createSlidingWindowRateLimiter({
   return (req, res, next) => {
     const now = Date.now();
     const key = getKey(req);
+    if (typeof key !== 'string' || key.length === 0 || !Number.isFinite(max) || max <= 0) {
+      logRateLimit(req, key, 'invalid_config');
+      return res.status(500).json({ error: 'Rate limiter misconfigured', code: 'INTERNAL_ERROR' });
+    }
     const effectiveMax = adaptive ? Math.floor(max * _getAdaptiveFactor()) : max;
 
     // ── Burst check: short-window spike protection ──────────────────────────
@@ -200,6 +221,7 @@ export function createSlidingWindowRateLimiter({
         res.set('Retry-After', String(Math.ceil(burstWindowMs / 1000)));
         res.set('X-RateLimit-Limit', String(effectiveMax));
         res.set('X-RateLimit-Remaining', '0');
+        logRateLimit(req, key, 'burst');
         return res
           .status(429)
           .json({ error: message, code: 'RATE_LIMIT_EXCEEDED', reason: 'burst' });
@@ -219,6 +241,7 @@ export function createSlidingWindowRateLimiter({
       const retryAfterMs = oldest ? oldest + windowMs - now : windowMs;
       res.set('Retry-After', String(Math.max(1, Math.ceil(retryAfterMs / 1000))));
       res.set('X-RateLimit-Remaining', '0');
+      logRateLimit(req, key, 'window');
       return res.status(429).json({ error: message, code: 'RATE_LIMIT_EXCEEDED' });
     }
 
