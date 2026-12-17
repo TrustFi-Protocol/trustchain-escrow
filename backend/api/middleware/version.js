@@ -1,8 +1,15 @@
 /**
  * Middleware to attach API version to the request and add it to the response headers.
+ * Version negotiation is synchronous and never retried; clients retrying
+ * in-flight settlement/fee operations must reuse the same Idempotency-Key so
+ * the server can reconcile duplicates. Timeouts are governed by downstream
+ * handlers, not by this middleware.
  * @param {string} version - The version string, e.g. 'v1'
  */
 export const versioning = (version) => {
+  if (typeof version !== 'string' || !/^v\d+$/.test(version)) {
+    throw new TypeError(`Invalid API version: ${version}`);
+  }
   return (req, res, next) => {
     req.apiVersion = version;
     res.setHeader('X-API-Version', version);

@@ -4,6 +4,10 @@
  * Provides search and export endpoints for the audit log.
  * All routes require admin authentication.
  *
+ * Cache invalidation: audit data is append-only and must always reflect the
+ * latest settlement/reconciliation state, so responses are never cached
+ * (`Cache-Control: no-store`). Failed requests are safe to retry.
+ *
  * @module routes/auditRoutes
  */
 
@@ -13,6 +17,10 @@ import auditService from '../../services/auditService.js';
 
 const router = express.Router();
 router.use(adminAuth);
+router.use((req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
 
 /**
  * @route  GET /api/audit

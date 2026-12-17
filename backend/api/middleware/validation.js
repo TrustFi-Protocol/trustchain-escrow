@@ -1,4 +1,5 @@
 import { validationResult, query, param, body } from 'express-validator';
+import logger from '../../lib/logger.js';
 
 /** Maximum unsigned 64-bit integer (inclusive) for on-chain / DB escrow identifiers. */
 const U64_MAX = 18446744073709551615n;
@@ -24,6 +25,13 @@ export function validate(chains) {
       message: e.msg,
       location: e.location,
     }));
+    logger.warn('Request validation failed', {
+      path: req.originalUrl,
+      requestId: req.id || req.headers['x-request-id'] || null,
+      tenantId: req.tenantId || req.headers['x-tenant-id'] || null,
+      asset: req.body?.asset ?? req.query?.asset ?? null,
+      fields: details.map((d) => d.field),
+    });
     return res.status(400).json({
       error: 'Validation failed',
       details,
