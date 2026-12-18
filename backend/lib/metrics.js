@@ -277,4 +277,21 @@ export const compressionRatio = new client.Histogram({
   registers: [register],
 });
 
+// ── Tenant Route Metrics ──────────────────────────────────────────────────────
+
+export const tenantRouteRequestsTotal = new client.Counter({
+  name: 'tenant_route_requests_total',
+  help: 'Total tenant API requests by route, tenant and outcome (timeouts counted separately)',
+  labelNames: ['route', 'tenant', 'outcome'],
+  registers: [register],
+});
+
+export const tenantRouteDurationMs = new client.Histogram({
+  name: 'tenant_route_duration_ms',
+  help: 'Duration of tenant API requests in milliseconds',
+  labelNames: ['route', 'tenant', 'outcome'],
+  buckets: [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000],
+  registers: [register],
+});
+
 export { register };
