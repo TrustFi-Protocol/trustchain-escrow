@@ -81,7 +81,12 @@ const listByAddress = async (req, res) => {
         .status(403)
         .json({ error: 'Forbidden: cannot access another wallet payment history.' });
     }
-    const payments = await paymentService.getByAddress(address);
+    const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 50));
+    const page = Math.min(1_000_000, Math.max(1, Number.parseInt(req.query.page, 10) || 1));
+    const payments = await paymentService.getByAddress(address, {
+      take: limit,
+      skip: (page - 1) * limit,
+    });
     res.json(payments);
   } catch (err) {
     logControllerError('payment.listByAddress', err, req);

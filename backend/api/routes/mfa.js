@@ -10,6 +10,7 @@ import express from 'express';
 import mfaController from '../controllers/mfaController.js';
 import authMiddleware from '../middleware/auth.js';
 import { requireMfa } from '../middleware/mfaAuth.js';
+import { idempotencyMiddleware } from '../../lib/idempotency.js';
 
 const router = express.Router();
 
@@ -78,8 +79,19 @@ router.post('/webauthn/register-options', mfaController.getWebAuthnRegistrationO
  * POST /api/mfa/webauthn/register-verify
  * Verify WebAuthn registration response
  * Body: { response: RegistrationResponseJSON }
+ *
+ * Idempotent: send an `Idempotency-Key` header and a retry with the same key and body
+ * replays the stored response (`Idempotent-Replayed: true`) instead of registering the
+ * credential twice; a retry while the first is in flight gets 409, and a key reused with
+ * a different body gets 422. Only this route is wrapped: the TOTP setup and verify-setup
+ * responses carry the TOTP secret / backup codes, and the verify routes issue MFA
+ * sessions, none of which may be kept in the replay cache.
  */
-router.post('/webauthn/register-verify', mfaController.verifyWebAuthnRegistration);
+router.post(
+  '/webauthn/register-verify',
+  idempotencyMiddleware,
+  mfaController.verifyWebAuthnRegistration,
+);
 
 /**
  * POST /api/mfa/webauthn/auth-options
