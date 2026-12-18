@@ -8,8 +8,21 @@ import {
 } from '../../middleware/validation.js';
 import authMiddleware from '../middleware/auth.js';
 import { authorizeBodyAddress, authorizeParamAddress } from '../middleware/authorization.js';
+import { query } from 'express-validator';
 
 const router = express.Router();
+
+/** Payment history pagination: 1 ≤ page ≤ 1,000,000 and 1 ≤ limit ≤ 100 (defaults 1 and 50). */
+const paymentPaginationRules = [
+  query('page')
+    .optional({ values: 'falsy' })
+    .isInt({ min: 1, max: 1_000_000 })
+    .withMessage('page must be an integer between 1 and 1000000'),
+  query('limit')
+    .optional({ values: 'falsy' })
+    .isInt({ min: 1, max: 100 })
+    .withMessage('limit must be an integer between 1 and 100'),
+];
 
 const captureRawBody = (req, _res, next) => {
   let data = '';
@@ -45,12 +58,14 @@ router.get('/status/:sessionId', authMiddleware, paymentController.getStatus);
 
 /**
  * @route  GET /api/payments/:address
- * @desc   List all payments for a Stellar address.
+ * @desc   List payments for a Stellar address, newest first.
+ * @query  page {number} 1–1000000 (default 1), limit {number} 1–100 (default 50)
  */
 router.get(
   '/:address',
   authMiddleware,
   stellarAddressParam('address'),
+  ...paymentPaginationRules,
   handleValidationErrors,
   authorizeParamAddress('address'),
   paymentController.listByAddress,

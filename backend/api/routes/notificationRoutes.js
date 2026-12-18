@@ -4,6 +4,32 @@ import adminAuth from '../middleware/adminAuth.js';
 
 const router = express.Router();
 
+const STATUS_CODES = {
+  400: 'BAD_REQUEST',
+  401: 'UNAUTHORIZED',
+  403: 'FORBIDDEN',
+  404: 'NOT_FOUND',
+  429: 'RATE_LIMITED',
+  500: 'INTERNAL_ERROR',
+};
+
+/**
+ * Standard error envelope `{ error: { code, message } }` for every JSON error response on
+ * this router. Handlers and `adminAuth` reply with `{ error: '<message>'[, code] }`; those
+ * bodies are rewritten before sending. HTML responses (GET /unsubscribe) are unaffected.
+ */
+router.use((_req, res, next) => {
+  const json = res.json.bind(res);
+  res.json = (body) => {
+    if (res.statusCode >= 400 && typeof body?.error === 'string') {
+      const code = body.code || STATUS_CODES[res.statusCode] || 'ERROR';
+      return json({ error: { code, message: body.error } });
+    }
+    return json(body);
+  };
+  next();
+});
+
 function getBaseUrl() {
   return process.env.EMAIL_BASE_URL || 'http://localhost:4000';
 }
@@ -111,8 +137,12 @@ router.post('/subscribe', async (req, res) => {
 });
 
 router.get('/queue', adminAuth, async (_req, res) => {
-  const snapshot = await emailService.getQueueSnapshot();
-  res.json(snapshot);
+  try {
+    const snapshot = await emailService.getQueueSnapshot();
+    res.json(snapshot);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
 });
 
 export default router;
