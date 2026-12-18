@@ -11,6 +11,24 @@ import {
 
 const router = express.Router();
 
+// The global request timeout returns 503. Never replay writes on an unknown outcome.
+function trackKycOperation(req, res, next) {
+  res.once('finish', () => {
+    if (res.statusCode < 500) return;
+    const { asset, fee, settlementId } = req.body ?? {};
+    req.log?.warn({
+      tenantId: req.tenant?.id,
+      asset: typeof asset === 'string' ? asset : null,
+      fee: ['number', 'string'].includes(typeof fee) ? fee : null,
+      settlementId: typeof settlementId === 'string' ? settlementId : null,
+      operation: req.route.path,
+      status: res.statusCode,
+      retry: req.method === 'GET' ? 'retry_read' : 'check_status_before_replay',
+    }, 'KYC operation failed');
+  });
+  next();
+}
+
 const captureRawBody = (req, _res, next) => {
   let data = '';
   req.on('data', (chunk) => (data += chunk));
@@ -51,6 +69,7 @@ router.get(
   stellarAddressParam('address'),
   handleValidationErrors,
   authorizeParamAddress('address'),
+  trackKycOperation,
   kycController.getStatus,
 );
 
@@ -58,9 +77,9 @@ router.get(
  * @route  POST /api/kyc/webhook
  * @desc   Sumsub webhook endpoint — updates verification status.
  */
-router.post('/webhook', captureRawBody, express.json(), kycController.webhook);
+router.post('/webhook', trackKycOperation, captureRawBody, express.json(), kycController.webhook);
 router.get('/admin', adminAuth, kycController.adminList);
 router.get('/admin/:address/history', adminAuth, kycController.adminHistory);
-router.patch('/admin/:address/status', adminAuth, express.json(), kycController.adminOverride);
+router.patch('/admin/:address/status', adminAuth, express.json(), trackKycOperation, kycController.adminOverride);
 
 export default router;

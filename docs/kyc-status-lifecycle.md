@@ -37,3 +37,11 @@ reason, timestamp, previous status, and correlation id.
 - Cached `approved` status should not unlock actions after the freshness window.
 - Rejected users should see the next allowed remediation step when available.
 - Suspended users should receive support-oriented copy instead of retry prompts.
+
+## Recovery after a failed request
+
+The server request deadline (REQUEST_TIMEOUT_MS, default 30000 ms) returns
+503 without cancelling a pending write. The router performs no automatic
+retries. Retry a failed status read with backoff. After an uncertain webhook
+or override, check the address status and admin history before replaying it.
+A KYC status alone cannot confirm fee settlement.

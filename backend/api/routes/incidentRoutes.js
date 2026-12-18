@@ -27,8 +27,32 @@ router.patch('/:id/status', incidentController.updateStatus);
 /** POST /api/incidents/:id/post-mortem — attach post-mortem */
 router.post('/:id/post-mortem', incidentController.attachPostMortem);
 
+function validateEscrowLinks(req, res, next) {
+  const { escrowIds, asset, fee, settlementId } = req.body ?? {};
+  res.once('finish', () => {
+    if (res.statusCode < 400) return;
+    req.log?.warn({
+      incidentId: req.params.id,
+      tenantId: req.tenant?.id,
+      asset: typeof asset === 'string' ? asset : null,
+      fee: ['number', 'string'].includes(typeof fee) ? fee : null,
+      settlementId: typeof settlementId === 'string' ? settlementId : null,
+      status: res.statusCode,
+    }, 'Incident escrow link failed');
+  });
+
+  if (escrowIds == null || escrowIds === '') {
+    return res.status(400).json({ error: 'escrowIds is required' });
+  }
+  const ids = Array.isArray(escrowIds) ? escrowIds : [escrowIds];
+  if (!ids.length || ids.some((id) => typeof id !== 'string' || !id.trim())) {
+    return res.status(400).json({ error: 'Expected non-empty escrow ID strings' });
+  }
+  return next();
+}
+
 /** POST /api/incidents/:id/link-escrows — link affected escrows to incident */
-router.post('/:id/link-escrows', incidentController.linkEscrows);
-router.post('/:id/escrows', incidentController.linkEscrows);
+router.post('/:id/link-escrows', validateEscrowLinks, incidentController.linkEscrows);
+router.post('/:id/escrows', validateEscrowLinks, incidentController.linkEscrows);
 
 export default router;
