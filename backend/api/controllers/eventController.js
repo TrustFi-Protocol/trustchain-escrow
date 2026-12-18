@@ -221,6 +221,8 @@ const recordDelivery = async (req, res) => {
       where: { id },
       select: { id: true, ledgerAt: true },
     });
+    // A timed-out lookup may finish after the caller has retried.
+    if (res.headersSent) return;
     if (!event) return res.status(404).json({ error: 'Event not found' });
 
     const deliveredAt = attemptedAt != null ? new Date(attemptedAt) : new Date();
@@ -237,6 +239,7 @@ const recordDelivery = async (req, res) => {
     res.json({ eventId: event.id, status, ...observed });
   } catch (err) {
     logControllerError('events.recordDelivery', err, req);
+    if (res.headersSent) return;
     res.status(500).json({ error: err.message });
   }
 };
