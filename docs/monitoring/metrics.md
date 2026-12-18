@@ -60,3 +60,15 @@ All dependency-timeout metrics carry the TrustFi context labels `asset`, `fee`, 
 - **Node.js**: Heap used, event loop lag (default prom-client)
 - **Circuit Breaker**: `circuit_breaker_state{name=...}` (0=closed,1=open)
 - **Chaos**: `chaos_injected_total{experiment_id,fault_type}`
+
+## Global registry access
+
+When METRICS_TOKEN is configured, send it as a bearer token. Without it,
+only unscoped internal scrapes are accepted. Requests with resolved tenant
+context, a tenant-bound user or X-Tenant-Id / X-Tenant-Slug require the
+operator token and otherwise receive 401. Keep the endpoint on a trusted
+network and configure the token for shared deployments.
+
+Concurrent authorised reads share one pending registry collection per process.
+A request timeout does not cancel collection. A later scrape can retry once
+the collection settles. Scrapes neither deliver nor acknowledge notifications.

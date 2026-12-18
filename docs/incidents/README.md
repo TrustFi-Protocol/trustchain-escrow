@@ -55,3 +55,10 @@ SLACK_INCIDENT_WEBHOOK  Slack incoming webhook URL
 ONCALL_SCHEDULE         JSON array of on-call rotation entries
 RUNBOOK_BASE_URL        Base URL for runbook links in alerts
 ```
+
+## Linking affected escrows
+
+Both POST aliases under /api/incidents/:id (escrows and link-escrows) accept
+escrowIds as a non-blank string or a non-empty array of non-blank strings.
+Malformed lists return 400 before any links are written. After a timeout,
+read the incident and compare affectedEscrowIds before resending missing IDs.
