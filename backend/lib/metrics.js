@@ -277,4 +277,21 @@ export const compressionRatio = new client.Histogram({
   registers: [register],
 });
 
+// ── PDF Route Metrics ─────────────────────────────────────────────────────────
+
+export const pdfRouteRequestsTotal = new client.Counter({
+  name: 'pdf_route_requests_total',
+  help: 'Total PDF generate/sign requests by route, tenant and outcome (timeouts counted separately)',
+  labelNames: ['route', 'tenant', 'outcome'],
+  registers: [register],
+});
+
+export const pdfRouteDurationMs = new client.Histogram({
+  name: 'pdf_route_duration_ms',
+  help: 'Duration of PDF generate/sign requests in milliseconds',
+  labelNames: ['route', 'tenant', 'outcome'],
+  buckets: [10, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000],
+  registers: [register],
+});
+
 export { register };

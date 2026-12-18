@@ -1,6 +1,7 @@
 import express from 'express';
 import searchController from '../controllers/searchController.js';
 import adminAuth from '../middleware/adminAuth.js';
+import { idempotencyMiddleware } from '../../lib/idempotency.js';
 import { createRedisSlidingWindowRateLimiter } from '../middleware/slidingRateLimiter.js';
 
 const router = express.Router();
@@ -49,8 +50,12 @@ router.get('/analytics', adminAuth, searchController.getAnalytics);
 /**
  * @route  POST /api/search/reindex
  * @desc   Rebuild the Elasticsearch index from the database.
+ *         Idempotent: send an `Idempotency-Key` header and a retry with the same key and
+ *         payload replays the stored response (`Idempotent-Replayed: true`) instead of
+ *         starting another reindex; a retry while the first is in flight gets 409, and a
+ *         key reused with a different payload gets 422.
  * @access Admin only
  */
-router.post('/reindex', adminAuth, searchController.reindex);
+router.post('/reindex', adminAuth, idempotencyMiddleware, searchController.reindex);
 
 export default router;
