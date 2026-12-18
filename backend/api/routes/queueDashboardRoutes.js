@@ -17,7 +17,30 @@ import {
   connection,
 } from '../../lib/queueConfig.js';
 
+/**
+ * Retry and timeout behavior
+ *
+ *   - Read endpoints (`GET /stats`, `GET /jobs`, `GET /jobs/:id`) are bounded by
+ *     QUEUE_HEALTH_TIMEOUT_MS (default 2000; integers 50–30000, otherwise the default).
+ *   - Only `GET /stats` retries internally: one retry (two attempts) on a timeout or a
+ *     transient connection error (ECONNRESET, ECONNREFUSED, ETIMEDOUT, EAI_AGAIN). It
+ *     answers 503 `QUEUE_HEALTH_UNAVAILABLE` when both attempts fail.
+ *   - `GET /jobs` and `GET /jobs/:id` do not retry; a timeout answers 503 `QUEUE_TIMEOUT`
+ *     with `retryable: true` and a `Retry-After: 1` header, and the client may repeat the read.
+ *   - Mutating endpoints (`/jobs/:id/retry`, `/cleanup`, `/queue/:action`, `/metrics/reset`)
+ *     are never retried automatically and are not time-bounded here; repeat them manually
+ *     only after checking the queue state.
+ */
 const router = express.Router();
+
+function timeoutResponse(res) {
+  res.set('Retry-After', '1');
+  return res.status(503).json({
+    error: 'Queue read timed out',
+    code: 'QUEUE_TIMEOUT',
+    retryable: true,
+  });
+}
 
 // Only bounded, low-cardinality telemetry is retained. No job payloads, Redis
 // error messages, auth headers, or arbitrary request identifiers are metrics.
@@ -155,41 +178,43 @@ router.get('/jobs', async (req, res) => {
 
     const targetQueue = queue === 'dead-letter' ? deadLetterQueue : stellarEventsQueue;
 
-    let jobs;
-    switch (state) {
-      case 'waiting':
-        jobs = await targetQueue.getWaiting(0, limit);
-        break;
-      case 'active':
-        jobs = await targetQueue.getActive();
-        break;
-      case 'completed':
-        jobs = await targetQueue.getCompleted(0, limit);
-        break;
-      case 'failed':
-        jobs = await targetQueue.getFailed(0, limit);
-        break;
-      default:
-        jobs = await targetQueue.getWaiting(0, limit);
-    }
+    const jobDetails = await boundedRead(async () => {
+      let jobs;
+      switch (state) {
+        case 'waiting':
+          jobs = await targetQueue.getWaiting(0, limit);
+          break;
+        case 'active':
+          jobs = await targetQueue.getActive();
+          break;
+        case 'completed':
+          jobs = await targetQueue.getCompleted(0, limit);
+          break;
+        case 'failed':
+          jobs = await targetQueue.getFailed(0, limit);
+          break;
+        default:
+          jobs = await targetQueue.getWaiting(0, limit);
+      }
 
-    const jobDetails = await Promise.all(
-      jobs.map(async (job) => {
-        const jobData = await job.getData();
-        return {
-          id: job.id,
-          name: job.name,
-          data: jobData,
-          opts: job.opts,
-          progress: job.progress,
-          processedOn: job.processedOn,
-          finishedOn: job.finishedOn,
-          failedReason: job.failedReason,
-          attemptsMade: job.attemptsMade,
-          timestamp: job.timestamp,
-        };
-      }),
-    );
+      return Promise.all(
+        jobs.map(async (job) => {
+          const jobData = await job.getData();
+          return {
+            id: job.id,
+            name: job.name,
+            data: jobData,
+            opts: job.opts,
+            progress: job.progress,
+            processedOn: job.processedOn,
+            finishedOn: job.finishedOn,
+            failedReason: job.failedReason,
+            attemptsMade: job.attemptsMade,
+            timestamp: job.timestamp,
+          };
+        }),
+      );
+    });
 
     res.json({
       jobs: jobDetails,
@@ -200,6 +225,7 @@ router.get('/jobs', async (req, res) => {
       },
     });
   } catch (error) {
+    if (error?.kind === 'timeout') return timeoutResponse(res);
     console.error('[Dashboard] Error fetching jobs:', error);
     res.status(500).json({ error: 'Failed to fetch jobs' });
   }
@@ -214,14 +240,13 @@ router.get('/jobs/:id', async (req, res) => {
     const { queue = 'main' } = req.query;
 
     const targetQueue = queue === 'dead-letter' ? deadLetterQueue : stellarEventsQueue;
-    const job = await targetQueue.getJob(id);
+    const job = await boundedRead(() => targetQueue.getJob(id));
 
     if (!job) {
       return res.status(404).json({ error: 'Job not found' });
     }
 
-    const jobData = await job.getData();
-    const jobLogs = await job.getLogs();
+    const [jobData, jobLogs] = await boundedRead(() => Promise.all([job.getData(), job.getLogs()]));
 
     res.json({
       id: job.id,
@@ -238,6 +263,7 @@ router.get('/jobs/:id', async (req, res) => {
       queueKey: job.queueKey,
     });
   } catch (error) {
+    if (error?.kind === 'timeout') return timeoutResponse(res);
     console.error('[Dashboard] Error fetching job details:', error);
     res.status(500).json({ error: 'Failed to fetch job details' });
   }

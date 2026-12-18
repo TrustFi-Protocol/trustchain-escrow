@@ -8,8 +8,43 @@ import express from 'express';
 import authMiddleware from '../middleware/auth.js';
 import { createRelayer } from '../../services/relayerService.js';
 import { errorsTotal } from '../../lib/metrics.js';
+import { createModuleLogger } from '../../config/logger.js';
 
+const log = createModuleLogger('relayerRoutes');
 const router = express.Router();
+
+const requestIdOf = (req) => req.requestId ?? req.correlationId ?? req.id ?? null;
+
+/**
+ * Authorization assertion (tenant isolation boundary): a caller may only relay or price a
+ * meta-transaction that it signed itself. The authenticated wallet address must match
+ * `metaTx.signer`; admins are exempt. Rejections are audited and return 403.
+ */
+function assertSignerIsCaller(req, res, next) {
+  const signer = req.body?.metaTx?.signer;
+  const actor = req.user?.address;
+  if (!signer || req.isAdmin || signer === actor) return next();
+
+  auditRelayer(req, 'rejected', { reason: 'signer_mismatch' });
+  return res.status(403).json({ error: 'Meta-transaction signer does not match the caller' });
+}
+
+/**
+ * Audit assertion: every relayer action leaves one structured record with the actor,
+ * tenant, route and outcome. No keys, signatures or fee-delegation data are logged.
+ */
+function auditRelayer(req, outcome, extra = {}) {
+  log.info({
+    message: 'relayer_audit',
+    outcome,
+    route: `${req.baseUrl}${req.path}`,
+    actor: req.user?.address ?? null,
+    signer: req.body?.metaTx?.signer ?? null,
+    tenantId: req.tenant?.id ?? null,
+    requestId: requestIdOf(req),
+    ...extra,
+  });
+}
 
 function getRelayer() {
   if (!process.env.RELAYER_SECRET_KEY) return null;
@@ -27,7 +62,7 @@ function getRelayer() {
  * POST /api/relayer/execute
  * Execute a meta-transaction
  */
-router.post('/execute', authMiddleware, async (req, res) => {
+router.post('/execute', authMiddleware, assertSignerIsCaller, async (req, res) => {
   try {
     const relayer = getRelayer();
     if (!relayer) {
@@ -43,6 +78,11 @@ router.post('/execute', authMiddleware, async (req, res) => {
     }
 
     const result = await relayer.executeMetaTransaction(metaTx, feeDelegation);
+
+    auditRelayer(req, result.success ? 'success' : 'failed', {
+      nonce: result.metaTxNonce,
+      transactionHash: result.transactionHash ?? null,
+    });
 
     if (result.success) {
       res.json({
@@ -61,6 +101,7 @@ router.post('/execute', authMiddleware, async (req, res) => {
   } catch (error) {
     console.error('Relayer execution error:', error);
     errorsTotal.inc({ type: 'relayer_error', route: '/api/relayer/execute' });
+    auditRelayer(req, 'error', { error: error.message });
 
     res.status(500).json({
       error: 'Failed to execute meta-transaction',
@@ -73,7 +114,7 @@ router.post('/execute', authMiddleware, async (req, res) => {
  * GET /api/relayer/fee-estimate
  * Estimate fee for a meta-transaction
  */
-router.post('/fee-estimate', authMiddleware, async (req, res) => {
+router.post('/fee-estimate', authMiddleware, assertSignerIsCaller, async (req, res) => {
   try {
     const relayer = getRelayer();
     if (!relayer) {
