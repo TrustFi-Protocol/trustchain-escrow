@@ -15,6 +15,7 @@
 import { Router } from 'express';
 import { SorobanRpc } from '@stellar/stellar-sdk';
 
+import { isTimeout, recordTimeout } from '../../lib/slaMetrics.js';
 import prisma from '../../lib/prisma.js';
 import cache from '../../lib/cache.js';
 import { pool } from '../websocket/handlers.js';
@@ -23,23 +24,52 @@ import { getQueueSnapshot } from '../../services/emailService.js';
 const RPC_URL = process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org';
 const STELLAR_TIMEOUT_MS = parseInt(process.env.HEALTH_STELLAR_TIMEOUT_MS || '5000', 10);
 
+const downstreamMs = Number(process.env.DOWNSTREAM_TIMEOUT_MS);
+const probeMs = Number.isSafeInteger(downstreamMs) && downstreamMs > 0 ? downstreamMs : 10_000;
 const router = Router();
 
 // ── Component checks ──────────────────────────────────────────────────────────
 
-async function checkDatabase() {
+// Probes are read-only. Retry on the next probe, never inside this request.
+async function probe(req, dependency, operation, work, timeoutMs = probeMs) {
+  const startedAt = Date.now();
+  const pending = Promise.resolve().then(work);
+  let timer;
+  let expired = false;
+  try {
+    return await Promise.race([
+      pending,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          expired = true;
+          reject(new Error('timeout'));
+        }, timeoutMs);
+      }),
+    ]);
+  } catch (err) {
+    if (expired || isTimeout(err)) {
+      const reconcile = recordTimeout(req, dependency, operation, startedAt);
+      if (expired) pending.then(() => reconcile('completed'), () => reconcile('failed'));
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function checkDatabase(req) {
   const t0 = Date.now();
   try {
-    await prisma.$queryRaw`SELECT 1`;
+    await probe(req, 'db', 'ping', () => prisma.$queryRaw`SELECT 1`);
     const latencyMs = Date.now() - t0;
 
     let poolInfo = null;
     try {
-      const rows = await prisma.$queryRaw`
+      const rows = await probe(req, 'db', 'pool', () => prisma.$queryRaw`
         SELECT count(*) AS connection_count, now() AS current_time
         FROM pg_stat_activity
         WHERE datname = current_database()
-      `;
+      `);
       poolInfo = {
         activeConnections: parseInt(rows[0].connection_count),
         timestamp: rows[0].current_time,
@@ -64,25 +94,21 @@ async function checkCache() {
   return { status, ...analytics };
 }
 
-async function checkStellar() {
+async function checkStellar(req) {
   const t0 = Date.now();
   try {
     const server = new SorobanRpc.Server(RPC_URL, { allowHttp: RPC_URL.startsWith('http://') });
-    const ledger = await Promise.race([
-      server.getLatestLedger(),
-      new Promise((_, reject) =>
-        setTimeout(() => reject(new Error('timeout')), STELLAR_TIMEOUT_MS),
-      ),
-    ]);
+    const ledger = await probe(req, 'stellar', 'latest_ledger',
+      () => server.getLatestLedger(), STELLAR_TIMEOUT_MS);
     return { status: 'ok', latencyMs: Date.now() - t0, ledger: ledger.sequence, rpcUrl: RPC_URL };
   } catch (err) {
     return { status: 'error', latencyMs: Date.now() - t0, error: err.message, rpcUrl: RPC_URL };
   }
 }
 
-async function checkEmail() {
+async function checkEmail(req) {
   try {
-    const snapshot = await getQueueSnapshot();
+    const snapshot = await probe(req, 'email', 'queue', getQueueSnapshot);
     const pending = snapshot.queue.filter((j) => j.status === 'queued').length;
     const failed = snapshot.queue.filter((j) => j.status === 'failed').length;
 
@@ -147,18 +173,19 @@ function basePayload() {
  *       503:
  *         description: Service is unhealthy — critical dependency down
  */
-router.get('/', async (_req, res) => {
+router.get('/', async (req, res) => {
   const [db, cacheResult, stellar, email] = await Promise.all([
-    checkDatabase(),
+    checkDatabase(req),
     checkCache(),
-    checkStellar(),
-    checkEmail(),
+    checkStellar(req),
+    checkEmail(req),
   ]);
   const websocket = checkWebSocket();
 
   const components = { db, cache: cacheResult, stellar, email, websocket };
   const status = aggregateStatus(components);
 
+  if (res.headersSent || res.destroyed) return;
   res.status(status === 'error' ? 503 : 200).json({
     status,
     ...basePayload(),
@@ -203,11 +230,12 @@ router.get('/live', (_req, res) => {
  *       503:
  *         description: Service is not ready — critical dependency unavailable
  */
-router.get('/ready', async (_req, res) => {
-  const [db, cacheResult] = await Promise.all([checkDatabase(), checkCache()]);
+router.get('/ready', async (req, res) => {
+  const [db, cacheResult] = await Promise.all([checkDatabase(req), checkCache()]);
   const components = { db, cache: cacheResult };
   const status = aggregateStatus(components);
 
+  if (res.headersSent || res.destroyed) return;
   res.status(status === 'error' ? 503 : 200).json({
     status,
     timestamp: new Date().toISOString(),

@@ -60,3 +60,44 @@ All dependency-timeout metrics carry the TrustFi context labels `asset`, `fee`, 
 - **Node.js**: Heap used, event loop lag (default prom-client)
 - **Circuit Breaker**: `circuit_breaker_state{name=...}` (0=closed,1=open)
 - **Chaos**: `chaos_injected_total{experiment_id,fault_type}`
+
+## Settlement delivery and timeout recovery
+
+An administrator can report a delivery attempt with POST /api/events/:id/delivery.
+Send an Idempotency-Key (1–128 printable non-space ASCII characters), status
+(success or failure), optional attemptedAt (epoch milliseconds), and the
+asset, feeId and settlementId when known. The server resolves the tenant.
+This endpoint measures delivery attempts. It does not send a webhook or move funds.
+
+For example, report an attempt with Idempotency-Key of settlement-7-attempt-1
+and the following JSON body.
+
+```json
+{"status":"success","asset":"USDC","feeId":"fee-3","settlementId":"settlement-7"}
+```
+
+Repeat the same payload and key after an uncertain response. A matching
+in-flight request returns 409, changed payloads return 422 and completed
+responses below 500 replay for 24 hours in the same process. Use a fresh key
+for a distinct delivery attempt. A 5xx releases the key. Check the delivery
+source before replaying across restarts or replicas. The histogram
+event_delivery_attempt_latency_ms records ledger-to-attempt latency by status.
+
+POST /api/expiry/run expects a positive integer batchSize when supplied
+(default 50, capped at 500). A malformed size returns 400 and an overlapping
+manual run for the same tenant in the same process returns 409. Expiry errors
+use error.code, error.message and error.fields for operation context.
+The global REQUEST_TIMEOUT_MS deadline (default 30000) returns 503 without
+cancelling the batch. Check /api/expiry/status and /api/expiry/pending and
+review partial failures before retrying. A timeout does not establish rollback.
+
+Health database and email probes use DOWNSTREAM_TIMEOUT_MS (default 10000).
+The Stellar probe uses HEALTH_STELLAR_TIMEOUT_MS (default 5000). A subsequent
+probe retries the read. No write is automatically resubmitted.
+
+dependency_timeouts_total and dependency_timeout_duration_ms track the
+affected operation. Expiry counts affected batches, including partial failures.
+dependency_timeout_reconciliations_total records late completion, failure or
+partial completion when the underlying outcome is observable. The asset, fee,
+tenant and settlement labels indicate present or unknown. Use the request ID
+to correlate actual identifiers in logs. Public health checks lack tenant scope.
