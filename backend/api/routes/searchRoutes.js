@@ -2,8 +2,30 @@ import express from 'express';
 import searchController from '../controllers/searchController.js';
 import adminAuth from '../middleware/adminAuth.js';
 import { createRedisSlidingWindowRateLimiter } from '../middleware/slidingRateLimiter.js';
+import { query } from 'express-validator';
+import { validate } from '../middleware/validation.js';
 
 const router = express.Router();
+
+/** Search pagination bounds: 1 ≤ page ≤ 1,000,000 and 1 ≤ limit ≤ 100 (defaults 1 and 20). */
+const searchPaginationRules = [
+  query('page')
+    .optional({ values: 'falsy' })
+    .isInt({ min: 1, max: 1_000_000 })
+    .withMessage('page must be an integer between 1 and 1000000'),
+  query('limit')
+    .optional({ values: 'falsy' })
+    .isInt({ min: 1, max: 100 })
+    .withMessage('limit must be an integer between 1 and 100'),
+];
+
+/** Suggestion count bound: 1 ≤ size ≤ 20 (default 5). */
+const suggestSizeRules = [
+  query('size')
+    .optional({ values: 'falsy' })
+    .isInt({ min: 1, max: 20 })
+    .withMessage('size must be an integer between 1 and 20'),
+];
 const publicSearchRateLimit = createRedisSlidingWindowRateLimiter({
   prefix: 'search',
   max: Number(process.env.SEARCH_RATE_LIMIT_PER_MINUTE || 60),
@@ -28,7 +50,7 @@ const publicSearchRateLimit = createRedisSlidingWindowRateLimiter({
  * @query  limit       {number}  default 20, max 100
  * @returns { data, page, limit, total, totalPages, hasNextPage, hasPreviousPage, facets }
  */
-router.get('/', publicSearchRateLimit, searchController.searchEscrows);
+router.get('/', publicSearchRateLimit, validate(searchPaginationRules), searchController.searchEscrows);
 
 /**
  * @route  GET /api/search/suggest
@@ -37,7 +59,7 @@ router.get('/', publicSearchRateLimit, searchController.searchEscrows);
  * @query  size  {number}  max suggestions to return (default 5, max 20)
  * @returns { suggestions: [{ text, score }] }
  */
-router.get('/suggest', publicSearchRateLimit, searchController.getSuggestions);
+router.get('/suggest', publicSearchRateLimit, validate(suggestSizeRules), searchController.getSuggestions);
 
 /**
  * @route  GET /api/search/analytics
