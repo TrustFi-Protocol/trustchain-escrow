@@ -28,6 +28,7 @@ This document describes the comprehensive MFA implementation for StellarTrustEsc
 - **Audit Trail**: Complete logging of all MFA attempts and changes
 - **Session Management**: 30-minute MFA sessions with automatic extension
 - **Replay Protection**: WebAuthn counter validation prevents replay attacks
+- **Dependency Observability**: MFA service and cache timeouts are measured with TrustFi context
 
 ## Architecture
 
@@ -260,6 +261,27 @@ Response:
   "expiresIn": "30m"
 }
 ```
+
+## MFA Dependency Timeouts and Reconciliation
+
+The MFA middleware bounds calls to the MFA service and session cache to 2 seconds per attempt.
+Timeouts are retried once after a 50 ms delay; non-timeout dependency errors are not retried.
+After retries are exhausted, protected requests retain the existing HTTP 500 response and fail
+closed, with `context` (`asset`, `fee`, `tenant`, and `settlement`) and
+`reconciliationStatus: "pending_reconciliation"` added to the error response. No MFA check is
+skipped. A subsequent request retries the idempotent lookup/session operation; `checkMfaStatus`
+continues its existing informational fallback while logging and measuring failures.
+
+The Prometheus registry records:
+
+- `dependency_failures_total` once for a dependency operation that exhausts its retry policy.
+- `dependency_timeouts_total` and `dependency_timeout_duration_ms` for each timed-out attempt.
+- `dependency_timeout_reconciliations_total` with outcome `recovered` or
+  `pending_reconciliation`.
+
+All four metrics include `dependency`, `operation`, `asset`, `fee`, `tenant`, and `settlement`
+labels. The same context is emitted together in structured dependency-failure logs and protected
+request error responses.
 
 ## Usage
 

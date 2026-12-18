@@ -20,9 +20,16 @@ const cache = {
   get: jest.fn(),
   set: jest.fn(),
 };
+const metrics = {
+  dependencyTimeoutsTotal: { inc: jest.fn() },
+  dependencyTimeoutDuration: { observe: jest.fn() },
+  dependencyTimeoutReconciliationsTotal: { inc: jest.fn() },
+  dependencyFailuresTotal: { inc: jest.fn() },
+};
 
 jest.unstable_mockModule('../../services/mfaService.js', () => ({ default: mfaService }));
 jest.unstable_mockModule('../../lib/cache.js', () => ({ default: cache }));
+jest.unstable_mockModule('../../lib/metrics.js', () => metrics);
 
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-mfa-secret';
 
@@ -313,6 +320,7 @@ describe('MFA Middleware', () => {
   describe('Error Handling', () => {
     it('should handle service errors gracefully', async () => {
       mfaService.requiresMfa.mockRejectedValue(new Error('Database error'));
+      req.body = { asset: 'USDC', fee: 'fee-1', settlementId: 'settle-1' };
 
       await requireMfa(req, res, next);
 
@@ -320,8 +328,24 @@ describe('MFA Middleware', () => {
       expect(res.json).toHaveBeenCalledWith(
         expect.objectContaining({
           error: 'Internal server error during MFA verification',
+          reconciliationStatus: 'pending_reconciliation',
+          context: {
+            asset: 'USDC',
+            fee: 'fee-1',
+            tenant: 'tenant-123',
+            settlement: 'settle-1',
+          },
         }),
       );
+      expect(metrics.dependencyFailuresTotal.inc).toHaveBeenCalledWith({
+        dependency: 'mfaService',
+        operation: 'requires_mfa',
+        outcome: 'error',
+        asset: 'USDC',
+        fee: 'fee-1',
+        tenant: 'tenant-123',
+        settlement: 'settle-1',
+      });
     });
 
     it('should handle cache errors gracefully', async () => {
@@ -331,6 +355,98 @@ describe('MFA Middleware', () => {
       await requireMfa(req, res, next);
 
       expect(res.status).toHaveBeenCalledWith(500);
+      expect(metrics.dependencyFailuresTotal.inc).toHaveBeenCalledWith({
+        dependency: 'cache',
+        operation: 'get_session',
+        outcome: 'error',
+        asset: 'unknown',
+        fee: 'unknown',
+        tenant: 'tenant-123',
+        settlement: 'unknown',
+      });
+    });
+
+    it('records a timeout recovered by the retry', async () => {
+      jest.useFakeTimers();
+      mfaService.requiresMfa
+        .mockImplementationOnce(() => new Promise(() => {}))
+        .mockResolvedValueOnce(false);
+
+      try {
+        const requestPromise = requireMfa(req, res, next);
+        await jest.advanceTimersByTimeAsync(2100);
+        await requestPromise;
+      } finally {
+        jest.useRealTimers();
+      }
+
+      expect(mfaService.requiresMfa).toHaveBeenCalledTimes(2);
+      expect(next).toHaveBeenCalledTimes(1);
+      expect(metrics.dependencyTimeoutReconciliationsTotal.inc).toHaveBeenCalledWith({
+        dependency: 'mfaService',
+        operation: 'requires_mfa',
+        outcome: 'recovered',
+        asset: 'unknown',
+        fee: 'unknown',
+        tenant: 'tenant-123',
+        settlement: 'unknown',
+      });
+      expect(metrics.dependencyFailuresTotal.inc).not.toHaveBeenCalled();
+    });
+
+    it('retries dependency timeouts once and records reconciliation metrics', async () => {
+      jest.useFakeTimers();
+      req.body = { asset: 'USDC', fee: 'fee-1', settlementId: 'settle-1' };
+      mfaService.requiresMfa.mockImplementation(() => new Promise(() => {}));
+
+      try {
+        const requestPromise = requireMfa(req, res, next);
+        await jest.advanceTimersByTimeAsync(5000);
+        await requestPromise;
+      } finally {
+        jest.useRealTimers();
+      }
+
+      expect(mfaService.requiresMfa).toHaveBeenCalledTimes(2);
+      expect(res.status).toHaveBeenCalledWith(500);
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({
+          reconciliationStatus: 'pending_reconciliation',
+          context: {
+            asset: 'USDC',
+            fee: 'fee-1',
+            tenant: 'tenant-123',
+            settlement: 'settle-1',
+          },
+        }),
+      );
+      expect(metrics.dependencyTimeoutsTotal.inc).toHaveBeenCalledTimes(2);
+      expect(metrics.dependencyTimeoutsTotal.inc).toHaveBeenCalledWith({
+        dependency: 'mfaService',
+        operation: 'requires_mfa',
+        asset: 'USDC',
+        fee: 'fee-1',
+        tenant: 'tenant-123',
+        settlement: 'settle-1',
+      });
+      expect(metrics.dependencyTimeoutReconciliationsTotal.inc).toHaveBeenCalledWith({
+        dependency: 'mfaService',
+        operation: 'requires_mfa',
+        outcome: 'pending_reconciliation',
+        asset: 'USDC',
+        fee: 'fee-1',
+        tenant: 'tenant-123',
+        settlement: 'settle-1',
+      });
+      expect(metrics.dependencyFailuresTotal.inc).toHaveBeenCalledWith({
+        dependency: 'mfaService',
+        operation: 'requires_mfa',
+        outcome: 'timeout',
+        asset: 'USDC',
+        fee: 'fee-1',
+        tenant: 'tenant-123',
+        settlement: 'settle-1',
+      });
     });
   });
 

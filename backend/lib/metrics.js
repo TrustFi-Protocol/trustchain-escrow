@@ -229,6 +229,13 @@ export const dependencyTimeoutsTotal = new client.Counter({
   registers: [register],
 });
 
+export const dependencyFailuresTotal = new client.Counter({
+  name: 'dependency_failures_total',
+  help: 'Total number of dependency operations that failed after their retry policy',
+  labelNames: ['dependency', 'operation', 'outcome', ...TRUSTFI_CONTEXT_LABELS],
+  registers: [register],
+});
+
 export const dependencyTimeoutDuration = new client.Histogram({
   name: 'dependency_timeout_duration_ms',
   help: 'Duration of dependency calls that exceeded their timeout budget in milliseconds',
