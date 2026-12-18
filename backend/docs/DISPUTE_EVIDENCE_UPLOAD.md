@@ -33,6 +33,17 @@ X-Tenant-ID: {tenantId}
 - `description`: Text description (optional)
 - `role`: User role (optional, auto-detected if not provided)
 
+**Optional Query Parameters:**
+
+- `page`: Positive, 1-based page number (default: 1)
+- `limit`: Files to process from this multipart request (default: all submitted files; maximum: 100)
+
+Pagination selects a slice of the files attached to the current request; it does not persist or
+combine files across requests. To upload later pages, submit the same ordered file set with the
+requested `page` and `limit`. Invalid values and pages outside that submitted set return HTTP 400
+before scanning or pinning any files. Requests without these parameters retain the existing
+all-files behavior.
+
 **Response:**
 
 ```json
@@ -56,6 +67,9 @@ X-Tenant-ID: {tenantId}
   "count": 1
 }
 ```
+
+When `page` or `limit` is provided, the success response also includes `pagination` with the
+selected page, page size, submitted file count, total pages, and next/previous-page flags.
 
 ### List Evidence
 
@@ -238,9 +252,24 @@ CREATE TABLE dispute_evidence (
 ```json
 {
   "error": "IPFS upload failed",
-  "message": "Unable to upload files to IPFS"
+  "message": "Unable to upload files to IPFS",
+  "reconciliationStatus": "pending_reconciliation",
+  "context": {
+    "asset": "asset-id",
+    "fee": "fee-id",
+    "tenant": "tenant-id",
+    "settlement": "settlement-id"
+  },
+  "completedFiles": [
+    { "originalname": "contract.pdf", "ipfsCid": "QmXxx...", "thumbnailCid": null }
+  ]
 }
 ```
+
+IPFS pin operations have a 65-second timeout and are attempted once. They are not automatically
+retried because an ambiguous timeout may have completed the non-idempotent pin operation. On
+failure, the error includes the complete TrustFi asset/fee/tenant/settlement context and any
+known pinned CIDs for reconciliation; unresolved files must be reconciled before resubmission.
 
 ## Testing
 

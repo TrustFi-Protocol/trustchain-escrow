@@ -79,6 +79,7 @@ describe('Dispute Evidence Upload', () => {
       escrow: {
         clientAddress: testUser.walletAddress,
         freelancerAddress: 'GFREELANCER1234567890123456789012345678901234567890123',
+        tokenAddress: 'USDC-issuer',
         totalAmount: '1000',
         status: 'Disputed',
       },
@@ -187,6 +188,47 @@ describe('Dispute Evidence Upload', () => {
       expect(response.body.error).toMatch(/Too many files/);
     });
 
+    it('uploads only the requested page and returns its pagination metadata', async () => {
+      const response = await request(app)
+        .post('/api/disputes/1/evidence?page=2&limit=1')
+        .set('Authorization', authToken)
+        .attach('files', validFileBuffer, 'first.txt')
+        .attach('files', validFileBuffer, 'second.txt');
+
+      expect(response.status).toBe(201);
+      expect(response.body.evidence).toHaveLength(1);
+      expect(response.body.evidence[0].filename).toBe('second.txt');
+      expect(response.body.pagination).toEqual({
+        page: 2,
+        limit: 1,
+        total: 2,
+        totalPages: 2,
+        hasNextPage: false,
+        hasPreviousPage: true,
+      });
+      expect(ipfsService.pinFile).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects pagination above the upper bound before scanning or pinning', async () => {
+      const response = await request(app)
+        .post('/api/disputes/1/evidence?limit=101')
+        .set('Authorization', authToken)
+        .set('x-trustfi-asset', 'asset-1')
+        .set('x-trustfi-fee', 'fee-2')
+        .set('x-trustfi-settlement', 'settlement-3')
+        .attach('files', validFileBuffer, 'test.txt');
+
+      expect(response.status).toBe(400);
+      expect(response.body.context).toEqual({
+        asset: 'asset-1',
+        fee: 'fee-2',
+        tenant: 'test-tenant-id',
+        settlement: 'settlement-3',
+      });
+      expect(virusScanner.quickScan).not.toHaveBeenCalled();
+      expect(ipfsService.pinFile).not.toHaveBeenCalled();
+    });
+
     it('rejects infected files', async () => {
       virusScanner.quickScan.mockResolvedValue({
         isInfected: true,
@@ -225,10 +267,20 @@ describe('Dispute Evidence Upload', () => {
       const response = await request(app)
         .post('/api/disputes/1/evidence')
         .set('Authorization', authToken)
+        .set('x-trustfi-fee', 'fee-2')
+        .set('x-trustfi-settlement', 'settlement-3')
         .attach('files', validFileBuffer, 'test.txt');
 
       expect(response.status).toBe(500);
       expect(response.body.error).toBe('IPFS upload failed');
+      expect(response.body.reconciliationStatus).toBe('pending_reconciliation');
+      expect(response.body.context).toEqual({
+        asset: 'USDC-issuer',
+        fee: 'fee-2',
+        tenant: 'test-tenant-id',
+        settlement: 'settlement-3',
+      });
+      expect(ipfsService.pinFile).toHaveBeenCalledTimes(1);
     });
   });
 

@@ -276,6 +276,18 @@ const postEvidence = async (req, res) => {
       message: 'Evidence uploaded successfully',
       evidence: evidenceWithUrls,
       count: evidenceRecords.length,
+      ...(req.uploadPagination?.explicit
+        ? {
+            pagination: {
+              page: req.uploadPagination.page,
+              limit: req.uploadPagination.limit,
+              total: req.uploadPagination.total,
+              totalPages: req.uploadPagination.totalPages,
+              hasNextPage: req.uploadPagination.hasNextPage,
+              hasPreviousPage: req.uploadPagination.hasPreviousPage,
+            },
+          }
+        : {}),
     });
   } catch (error) {
     console.error('Error posting evidence:', error);
