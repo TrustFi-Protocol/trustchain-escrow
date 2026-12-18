@@ -44,6 +44,23 @@ router.get('/search', validatePagination, escrowController.searchEscrowsV1);
 
 /**
  * @route  POST /api/escrows/broadcast
+ *
+ * Cache invalidation and recovery (#820):
+ * - Cache keys use the tenant slug. A finished 2xx broadcast invalidates
+ *   t:<tenantId>:escrows once, covering every list page and escrow detail
+ *   across assets. Search and export jobs are uncached here. Milestones use
+ *   escrow:<id> tags and are not evicted by the collection tag alone.
+ * - Validation errors, 409 in-flight requests, 422 conflicts, failed submissions
+ *   and 5xx timeouts do not evict. A replay returns before invalidateOn.
+ * - Keep asset, fee, tenant and settlement ID together in incident logs and
+ *   errors. Use a distinct Idempotency-Key per tenant and settlement. For an
+ *   in-flight request, back off. Never sign a second transfer on timeout.
+ * - After an ambiguous failure (5xx may release the key), check the signed
+ *   transaction hash on Stellar and reconcile the database before retrying.
+ *   Resubmit identical signedXdr with the same key only if safe to retry.
+ * - Cache invalidation is best effort. After confirmed settlement or a cache
+ *   outage, re-invalidate the tenant's escrows tag and, if milestones changed,
+ *   its escrow:<id> tag. A cache hit is not proof of settlement.
  */
 router.post(
   '/broadcast',
