@@ -102,6 +102,45 @@ swaggerSpec.info['x-webhook-sla'] = {
   },
 };
 
+// Document the TrustFi multi-asset retry path contract for tenant operations
+// so consumers can discover retry, timeout, reconciliation, and cache
+// invalidation guarantees programmatically.
+swaggerSpec.info['x-tenant-retry-contract'] = {
+  description:
+    'TrustFi multi-asset tenant operations preserve asset, fee, tenant, and ' +
+    'settlement context across retries, timeouts, and reconciliation.',
+  correlationFields: ['tenantId', 'asset', 'fee', 'settlementId', 'operationId'],
+  logging: {
+    fields: ['tenantId', 'asset', 'fee', 'settlementId', 'operationId'],
+    note: 'All retry, timeout, and reconciliation logs and error payloads include the correlation fields together.',
+  },
+  retry: {
+    strategy: 'exponential-with-jitter',
+    maxAttempts: 5,
+    backoffSchedule: ['immediate', '1s', '5s', '30s', '2m'],
+    retryableErrors: ['dependency_timeout', 'dependency_unavailable', 'transient_settlement_error'],
+    nonRetryableErrors: ['invalid_input', 'insufficient_funds', 'asset_not_supported'],
+    note: 'Retries reuse the same operationId and settlementId so in-flight operations are idempotent.',
+  },
+  timeout: {
+    perAttemptMs: 10000,
+    operationDeadlineMs: 60000,
+    onTimeout:
+      'The in-flight operation is marked timed_out, its cache entries are invalidated, and it is handed to reconciliation.',
+  },
+  reconciliation: {
+    trigger: ['timeout', 'terminal_failure', 'ambiguous_dependency_response'],
+    behavior:
+      'Reconciliation queries the settlement source of truth by settlementId and asset, then either completes the operation or records a terminal failure without silent data loss.',
+    states: ['pending', 'in_flight', 'timed_out', 'reconciling', 'completed', 'failed'],
+  },
+  cacheInvalidation: {
+    keys: ['tenantId', 'asset', 'settlementId'],
+    invalidatedOn: ['retry_success', 'terminal_failure', 'timeout'],
+    note: 'Cache entries keyed by tenant, asset, and settlement are invalidated together to avoid stale multi-asset balances.',
+  },
+};
+
 /**
  * Attach Swagger UI and JSON spec endpoints to an Express app.
  * @param {import('express').Application} app
