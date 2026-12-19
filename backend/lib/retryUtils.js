@@ -61,7 +61,7 @@ export function isRetryableError(error) {
  * @param {Object} config - Retry configuration
  * @returns {Promise} Operation result
  */
-export async function retryDatabaseOperation(operation, config = retryConfig) {
+export async function retryDatabaseOperation(operation, config = retryConfig, context = null) {
   const breaker = getBreaker('database', {
     failureThreshold: 5,
     successThreshold: 2,
@@ -74,11 +74,27 @@ export async function retryDatabaseOperation(operation, config = retryConfig) {
     throw new CircuitOpenError('database', breaker._nextAttemptAt);
   }
 
+  // Optional operation context (e.g. TrustFi multi-asset flow identifiers).
+  // Kept together in every log/error so asset, fee, tenant and settlement
+  // context is never split across records.
+  const operationContext = context
+    ? {
+        assetId: context.assetId ?? null,
+        feeId: context.feeId ?? null,
+        tenantId: context.tenantId ?? null,
+        settlementId: context.settlementId ?? null,
+      }
+    : null;
+
+  const timeoutMs = Number.isFinite(config.timeoutMs) && config.timeoutMs > 0 ? config.timeoutMs : null;
+
   let lastError;
 
   for (let attempt = 1; attempt <= config.attempts; attempt++) {
     try {
-      const result = await breaker.execute(operation);
+      const result = timeoutMs
+        ? await breaker.execute(() => withTimeout(operation, timeoutMs, operationContext))
+        : await breaker.execute(operation);
       return result;
     } catch (error) {
       // Re-throw immediately for circuit-open rejections — no retry
@@ -95,6 +111,15 @@ export async function retryDatabaseOperation(operation, config = retryConfig) {
 
       // If this is the last attempt or error is not retryable, throw
       if (attempt === config.attempts || !isRetryableError(error)) {
+        if (operationContext) {
+          log.error({
+            message: 'db_retry_exhausted',
+            attempt,
+            maxAttempts: config.attempts,
+            error: error.message,
+            ...operationContext,
+          });
+        }
         throw error;
       }
 
@@ -107,6 +132,7 @@ export async function retryDatabaseOperation(operation, config = retryConfig) {
         maxAttempts: config.attempts,
         error: error.message,
         retryInMs: delay,
+        ...(operationContext || {}),
       });
 
       await new Promise((resolve) => setTimeout(resolve, delay));
@@ -114,6 +140,50 @@ export async function retryDatabaseOperation(operation, config = retryConfig) {
   }
 
   throw lastError;
+}
+
+/**
+ * Enforce a bounded timeout on an in-flight operation.
+ * Rejects with a retryable timeout error carrying the operation context so
+ * callers can reconcile the in-flight state instead of silently losing data.
+ *
+ * @param {Function} operation - Async operation to bound
+ * @param {number} timeoutMs - Maximum time to wait for the operation
+ * @param {Object|null} context - Optional operation context identifiers
+ * @returns {Promise} Operation result
+ */
+export function withTimeout(operation, timeoutMs, context = null) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const error = new Error(`Operation timed out after ${timeoutMs}ms`);
+      error.code = 'ETIMEDOUT';
+      error.retryable = true;
+      if (context) {
+        error.context = { ...context };
+      }
+      reject(error);
+    }, timeoutMs);
+
+    Promise.resolve()
+      .then(() => operation())
+      .then(
+        (result) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(result);
+        },
+        (error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(error);
+        }
+      );
+  });
 }
 
 /**

@@ -36,7 +36,123 @@ const redactPaths = [
   'req.body.secret_key',
   'req.body.seed',
   'req.body.mnemonic',
+  'req.body.assetSecret',
+  'req.body.asset_secret',
+  'req.body.settlementSecret',
+  'req.body.settlement_secret',
+  'req.body.feeSecret',
+  'req.body.fee_secret',
+  'req.body.tenantSecret',
+  'req.body.tenant_secret',
+  'req.body.apiKey',
+  'req.body.api_key',
+  'req.body.signature',
+  'req.body.signedTransaction',
+  'req.body.signed_transaction',
+  'req.body.xdr',
+  'req.body.transactionXdr',
+  'req.body.transaction_xdr',
+  'req.body.operationContext.assetSecret',
+  'req.body.operationContext.asset_secret',
+  'req.body.operationContext.settlementSecret',
+  'req.body.operationContext.settlement_secret',
+  'req.body.operationContext.feeSecret',
+  'req.body.operationContext.fee_secret',
+  'req.body.operationContext.tenantSecret',
+  'req.body.operationContext.tenant_secret',
+  'req.body.operationContext.apiKey',
+  'req.body.operationContext.api_key',
+  'req.body.operationContext.signature',
+  'req.body.operationContext.signedTransaction',
+  'req.body.operationContext.signed_transaction',
+  'req.body.operationContext.xdr',
+  'req.body.operationContext.transactionXdr',
+  'req.body.operationContext.transaction_xdr',
+  'req.body.operationContext.authorization',
+  'req.body.operationContext.cookie',
+  'req.body.operationContext.password',
+  'req.body.operationContext.private_key',
+  'req.body.operationContext.secret_key',
+  'req.body.operationContext.seed',
+  'req.body.operationContext.mnemonic',
+  'operationContext.assetSecret',
+  'operationContext.asset_secret',
+  'operationContext.settlementSecret',
+  'operationContext.settlement_secret',
+  'operationContext.feeSecret',
+  'operationContext.fee_secret',
+  'operationContext.tenantSecret',
+  'operationContext.tenant_secret',
+  'operationContext.apiKey',
+  'operationContext.api_key',
+  'operationContext.signature',
+  'operationContext.signedTransaction',
+  'operationContext.signed_transaction',
+  'operationContext.xdr',
+  'operationContext.transactionXdr',
+  'operationContext.transaction_xdr',
+  'operationContext.authorization',
+  'operationContext.cookie',
+  'operationContext.password',
+  'operationContext.private_key',
+  'operationContext.secret_key',
+  'operationContext.seed',
+  'operationContext.mnemonic',
 ];
+
+const OPERATION_CONTEXT_ID_FIELDS = [
+  'assetId',
+  'asset_id',
+  'assetCode',
+  'asset_code',
+  'assetIssuer',
+  'asset_issuer',
+  'feeId',
+  'fee_id',
+  'feeAssetId',
+  'fee_asset_id',
+  'feeAmount',
+  'fee_amount',
+  'feeBps',
+  'fee_bps',
+  'tenantId',
+  'tenant_id',
+  'settlementId',
+  'settlement_id',
+  'settlementStatus',
+  'settlement_status',
+  'operationId',
+  'operation_id',
+  'idempotencyKey',
+  'idempotency_key',
+  'attempt',
+  'maxAttempts',
+  'max_attempts',
+  'timeoutMs',
+  'timeout_ms',
+  'reconciliationStatus',
+  'reconciliation_status',
+];
+
+/**
+ * Normalizes a multi-asset operation context so asset, fee, tenant, and
+ * settlement identifiers are always logged together. Only identifier-like
+ * fields are copied; any secret-bearing fields are dropped (and are also
+ * covered by the pino redact paths above).
+ */
+export function normalizeOperationContext(context) {
+  if (!context || typeof context !== 'object') return null;
+
+  const normalized = {};
+  for (const field of OPERATION_CONTEXT_ID_FIELDS) {
+    const value = context[field];
+    if (value === undefined || value === null) continue;
+    if (typeof value === 'object') continue;
+    normalized[field] = value;
+  }
+
+  return Object.keys(normalized).length > 0 ? normalized : null;
+}
 
 export const logger = pino(
   {
@@ -83,12 +199,21 @@ const pinoRequestLogger = pinoHttp({
   customProps: (req, res) => {
     const userId = req.user?.userId || null;
     const tenantId = req.tenant?.id || null;
+    const operationContext = normalizeOperationContext(
+      req.operationContext || req.body?.operationContext || req.body?.operation_context,
+    );
+    const contextTenantId =
+      operationContext?.tenantId ?? operationContext?.tenant_id ?? null;
+    const effectiveTenantId = tenantId ?? contextTenantId;
 
     if (process.env.SENTRY_DSN) {
       Sentry.configureScope((scope) => {
         scope.setTag('request_id', req.id);
         if (userId) scope.setUser({ id: String(userId) });
-        if (tenantId) scope.setTag('tenant_id', String(tenantId));
+        if (effectiveTenantId) scope.setTag('tenant_id', String(effectiveTenantId));
+        if (operationContext) {
+          scope.setExtra('operationContext', operationContext);
+        }
         scope.setExtra('endpoint', req.originalUrl);
       });
 
@@ -99,7 +224,8 @@ const pinoRequestLogger = pinoHttp({
           statusCode: res?.statusCode,
           requestId: req.id,
           userId,
-          tenantId,
+          tenantId: effectiveTenantId,
+          ...(operationContext || {}),
         },
         level: 'info',
       });
@@ -108,7 +234,8 @@ const pinoRequestLogger = pinoHttp({
     return {
       requestId: req.id,
       userId,
-      tenantId,
+      tenantId: effectiveTenantId,
+      ...(operationContext ? { operationContext } : {}),
       endpoint: req.originalUrl,
       method: req.method,
       status: res.statusCode,
