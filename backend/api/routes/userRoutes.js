@@ -77,3 +77,36 @@ router.delete('/:address/export/jobs/:jobId', exportController.cancelExportJob);
 router.delete('/:address/data', adminAuth, exportController.deleteUserData);
 
 export default router;
+
+// --- issue #841 helpers ---
+/** Structured context kept together in logs and errors for # 841. */
+function operationContext(req) {
+  return {
+    asset: req?.body?.asset ?? req?.query?.asset ?? null,
+    fee: req?.body?.fee ?? null,
+    tenant: req?.header?.('x-tenant-id') ?? req?.query?.tenant ?? null,
+    settlementId: req?.body?.settlementId ?? req?.query?.settlementId ?? null,
+  };
+}
+
+/** Explicit retry/timeout/reconciliation policy for an in-flight operation. */
+const OPERATION_POLICY = Object.freeze({
+  maxAttempts: 3,
+  timeoutMs: 5000,
+  backoffMs: 200,
+  reconcileOnTimeout: true,
+});
+
+function assertValidContext(ctx) {
+  if (!ctx.tenant || !ctx.settlementId) {
+    const err = new Error('invalid_operation_context');
+    err.code = 'INVALID_OPERATION_CONTEXT';
+    err.context = ctx; // identifiers together, no secrets
+    throw err;
+  }
+  return ctx;
+}
+
+module.exports.operationContext = operationContext;
+module.exports.OPERATION_POLICY = OPERATION_POLICY;
+module.exports.assertValidContext = assertValidContext;
