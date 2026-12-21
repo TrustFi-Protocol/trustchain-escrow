@@ -158,6 +158,7 @@ pub fn assign_arbiter(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use soroban_sdk::testutils::Address as _;
 
     #[test]
     fn test_role_enum_equality() {
@@ -165,5 +166,23 @@ mod tests {
         assert_ne!(Role::Admin, Role::Client);
         assert_ne!(Role::Client, Role::Freelancer);
         assert_ne!(Role::Freelancer, Role::Arbiter);
+    }
+
+    #[test]
+    fn test_require_admin_checks_caller_and_bound() {
+        let env = Env::default();
+
+        // Uninitialized admin returns E2 rather than panicking.
+        let caller = Address::generate(&env);
+        assert_eq!(require_admin(&env, &caller), Err(EscrowError::E2));
+
+        // Store the admin and verify the success path.
+        let admin = Address::generate(&env);
+        env.storage().instance().set(&DataKey::Admin, &admin);
+        assert_eq!(require_admin(&env, &admin), Ok(()));
+
+        // A different caller is rejected with E3, not a panic.
+        let other = Address::generate(&env);
+        assert_eq!(require_admin(&env, &other), Err(EscrowError::E3));
     }
 }
